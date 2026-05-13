@@ -36,6 +36,30 @@ Useful switches:
 - `--hash-slots N` resizes the GPU visited table.
 - `--eigen-iters N` changes the power-iteration count.
 - `--no-eigen` skips the steady-state demo.
+- `--combination-scan N` runs a GPU trajectory sweep across `N` deterministic module-coupled combinations instead of the DFS demo.
+- `--cycle-search-depth N` runs a heuristic closed-cycle beam search over module transitions instead of the sink-prefix scan.
+- `--cycle-beam-width N` controls how many partial cycle candidates survive each beam step.
+- `--cycle-branch-factor N` controls how many coupling neighbors each module expands to in cycle search.
+- `--cycle-top-k N` changes how many closed cycle candidates are reported.
+- `--cycle-swing-limit N` limits how far a cycle candidate may drift from balance before pruning.
+- `--trajectory-cap N` limits tricks traced per scanned combination.
+- `--scan-retries N` tries up to `N` module choices per step before declaring a dead end.
+- `--scan-batch-size N` controls how many combinations are evaluated per GPU batch.
+- `--scan-top-k N` changes how many longest trajectories are reported.
+- `--scan-seed N` changes the deterministic combination family used by the scanner.
+- Scan reports now include a module trace only for the best combination, plus a frontier diagnosis for that best result.
+
+Example cycle-piece search:
+
+```powershell
+.\build\Release\bmn_mtc_demo.exe --max-module-depth 3 --max-module-cards 12 --cycle-search-depth 128 --cycle-beam-width 512 --cycle-branch-factor 24 --cycle-top-k 10 --cycle-swing-limit 26 --no-eigen
+```
+
+Example million-combination sweep:
+
+```powershell
+.\build\Release\bmn_mtc_demo.exe --max-module-depth 3 --max-module-cards 12 --combination-scan 1000000 --trajectory-cap 64 --scan-retries 8 --scan-top-k 10 --no-eigen
+```
 
 ## Implementation Notes
 
@@ -43,3 +67,6 @@ Useful switches:
 - Shared-memory card limits keep the hot count filter off global memory.
 - Player-swap canonicalization halves the effective deduplication footprint before hashing.
 - The steady-state pass works on a heuristic module coupling matrix, not a full exact deck transition matrix.
+- The combination scan mode uses deterministic seed-guided module coupling. A repeated canonical state under one seed is reported as an infinite trajectory for that sampled combination family.
+- The cycle search mode now collapses closed candidates to their primitive repeating period and validates the per-period card footprint against the 52-card inventory. That removes trivial repeated supercycles from the top list and keeps only cycle pieces that can fit inside a realizable deck fragment.
+- The cycle search mode is the first step toward post-prefix search: it looks for closed module sequences with zero net card swing and matching leader handoff, so repeating a validated primitive cycle can project beyond 10k tricks even though the sink-prefix search is structurally capped around the 16 face cards.

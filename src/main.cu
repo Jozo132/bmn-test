@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -19,6 +20,9 @@ constexpr int kBitsPerCard = 3;
 constexpr int kCardsPerLane = 21;
 constexpr int kMaxPackedCards = kCardsPerLane * 2;
 constexpr int kMaxModuleCards = 16;
+constexpr int kMaxScanHistory = 128;
+constexpr int kStoredTraceLimit = 64;
+constexpr int kPrintedCycleTraceLimit = 32;
 constexpr unsigned long long kEmptyKey = 0xffffffffffffffffULL;
 
 enum Rank : std::uint8_t {
@@ -77,8 +81,104 @@ struct Options {
     int childLimit = 10;
     int hashSlots = 1 << 15;
     int eigenIterations = 12;
+    int cycleSearchDepth = 0;
+    int cycleBeamWidth = 256;
+    int cycleBranchFactor = 16;
+    int cycleTopK = 10;
+    int cycleSwingLimit = 26;
+    int scanBatchSize = 1 << 16;
+    int scanTopK = 50;
+    int scanTrajectoryCap = 64;
+    int scanModuleRetries = 8;
+    unsigned long long combinationScanCount = 0;
+    unsigned long long combinationSeed = 0x9e3779b97f4a7c15ULL;
     bool printModules = false;
     bool runEigenDemo = true;
+};
+
+enum StopReason : std::uint8_t {
+    kDeadEnd = 0,
+    kLoop = 1,
+    kCap = 2,
+};
+
+struct CombinationResult {
+    unsigned long long combinationId = 0;
+    unsigned long long combinationSeed = 0;
+    std::uint32_t steps = 0;
+    std::uint16_t tricks = 0;
+    std::uint16_t storedTraceLength = 0;
+    std::uint8_t traceTruncated = 0;
+    std::uint8_t stopReason = kDeadEnd;
+    std::uint32_t moduleTrace[kStoredTraceLimit] = {0};
+    SearchState finalState{};
+};
+
+enum BuildFailureReason : std::uint8_t {
+    kBuildOk = 0,
+    kBuildInvalidTotals = 1,
+    kBuildInventoryExceeded = 2,
+    kBuildFrontOverflow = 3,
+    kBuildDeckTotalMismatch = 4,
+    kBuildReplayMismatch = 5,
+    kBuildFailureCount = 6,
+};
+
+struct FrontierAnalysis {
+    unsigned long long validModules = 0;
+    unsigned long long failureCounts[kBuildFailureCount] = {0, 0, 0, 0, 0, 0};
+    int remainingSpots = 0;
+    int remainingFaces = 0;
+    int maxAdditionalTricksByFaces = 0;
+    int frontHeadroom[2] = {0, 0};
+};
+
+struct GpuCapacity {
+    std::size_t freeBytes = 0;
+    std::size_t totalBytes = 0;
+    std::size_t batchBytes = 0;
+    std::size_t maxResultSlots = 0;
+    double freePercent = 0.0;
+    double batchMultiplier = 0.0;
+};
+
+struct ScanSummary {
+    unsigned long long tested = 0;
+    unsigned long long infinite = 0;
+    unsigned long long totalSteps = 0;
+    unsigned long long totalTricks = 0;
+    double scanElapsedSeconds = 0.0;
+    double totalElapsedSeconds = 0.0;
+    double combinationsPerSecond = 0.0;
+    GpuCapacity capacity{};
+    std::vector<CombinationResult> topResults;
+};
+
+struct CycleCandidate {
+    std::vector<std::uint32_t> moduleIndices;
+    std::int32_t netSwing = 0;
+    std::uint8_t startLeader = 0;
+    std::uint8_t nextLeader = 0;
+    std::uint16_t primitivePeriod = 0;
+    double couplingScore = 0.0;
+    double score = 0.0;
+};
+
+struct CycleInventoryProfile {
+    int rankCounts[kRankCount] = {0, 0, 0, 0, 0};
+    int playerRankCounts[2][kRankCount] = {{0, 0, 0, 0, 0}, {0, 0, 0, 0, 0}};
+    int playerTotals[2] = {0, 0};
+    bool valid = false;
+};
+
+struct CycleSearchSummary {
+    double elapsedSeconds = 0.0;
+    int searchedDepth = 0;
+    int beamWidth = 0;
+    int branchFactor = 0;
+    unsigned long long closedCandidates = 0;
+    unsigned long long inventoryValidCycles = 0;
+    std::vector<CycleCandidate> topCycles;
 };
 
 struct DeviceContext {
@@ -129,6 +229,10 @@ __host__ __device__ unsigned long long mix64(unsigned long long value) {
 __host__ __device__ void hash_mix(Hash128& hash, const unsigned long long value) {
     hash.lo = mix64(hash.lo ^ (value + 0x9e3779b97f4a7c15ULL));
     hash.hi = mix64(hash.hi + (value ^ 0xc2b2ae3d27d4eb4fULL));
+}
+
+__host__ __device__ unsigned long long collapse_hash(const Hash128& hash) {
+    return mix64(hash.lo ^ (hash.hi + 0x9e3779b97f4a7c15ULL));
 }
 
 __host__ __device__ std::uint8_t deck_get(const PackedDeck& deck, const int index) {
@@ -350,6 +454,50 @@ __host__ __device__ bool build_predecessor(const SearchState& successor, const R
 
     SearchState replay{};
     return forward_module(*predecessor, module, &replay) && states_equal_core(replay, successor);
+}
+
+BuildFailureReason diagnose_predecessor_failure(const SearchState& successor, const RelativeModule& module,
+                                                const std::uint8_t* cardLimits) {
+    const std::uint8_t leader = static_cast<std::uint8_t>(successor.nextLeader ^ module.winnerRelative);
+    const std::uint8_t winner = successor.nextLeader;
+
+    std::uint8_t prepend[2][kMaxModuleCards] = {{0}, {0}};
+    std::uint8_t prependCount[2] = {0, 0};
+    for (int index = 0; index < module.length; ++index) {
+        const std::uint8_t owner = static_cast<std::uint8_t>(leader ^ module.owners[index]);
+        prepend[owner][prependCount[owner]++] = module.ranks[index];
+    }
+
+    const std::uint8_t loser = static_cast<std::uint8_t>(winner ^ 1U);
+    const int winnerTotal = static_cast<int>(successor.totalCards[winner]) - static_cast<int>(prependCount[loser]);
+    const int loserTotal = static_cast<int>(successor.totalCards[loser]) + static_cast<int>(prependCount[loser]);
+    if (winnerTotal < 0 || loserTotal < 0 || winnerTotal > 52 || loserTotal > 52) {
+        return kBuildInvalidTotals;
+    }
+
+    SearchState predecessor = successor;
+    predecessor.totalCards[winner] = static_cast<std::uint8_t>(winnerTotal);
+    predecessor.totalCards[loser] = static_cast<std::uint8_t>(loserTotal);
+    predecessor.nextLeader = leader;
+    predecessor.depth = static_cast<std::uint8_t>(successor.depth + 1U);
+    for (int rank = 0; rank < kRankCount; ++rank) {
+        const int updated = static_cast<int>(successor.knownCounts[rank]) + static_cast<int>(module.rankCounts[rank]);
+        if (updated > cardLimits[rank]) {
+            return kBuildInventoryExceeded;
+        }
+        predecessor.knownCounts[rank] = static_cast<std::uint8_t>(updated);
+    }
+    if (!deck_prepend(predecessor.decks[0], prepend[0], prependCount[0]) ||
+        !deck_prepend(predecessor.decks[1], prepend[1], prependCount[1])) {
+        return kBuildFrontOverflow;
+    }
+    if (predecessor.decks[0].length > predecessor.totalCards[0] || predecessor.decks[1].length > predecessor.totalCards[1]) {
+        return kBuildDeckTotalMismatch;
+    }
+
+    SearchState replay{};
+    return forward_module(predecessor, module, &replay) && states_equal_core(replay, successor) ? kBuildOk
+                                                                                                  : kBuildReplayMismatch;
 }
 
 __device__ bool seen_or_insert_hash(const Hash128 hash, unsigned long long* visitedLo, unsigned long long* visitedHi,
@@ -622,7 +770,7 @@ std::vector<RelativeModule> generate_modules(const int maxDepth, const int maxCa
     return modules;
 }
 
-SearchState build_terminal_sink() {
+__host__ __device__ SearchState build_terminal_sink() {
     SearchState sink{};
     sink.totalCards[0] = 52;
     sink.totalCards[1] = 0;
@@ -700,6 +848,91 @@ std::vector<KernelResult> get_predecessors(const DeviceContext& context, const S
     return results;
 }
 
+GpuCapacity query_gpu_capacity(const int scanBatchSize) {
+    GpuCapacity capacity{};
+    CUDA_CHECK(cudaMemGetInfo(&capacity.freeBytes, &capacity.totalBytes));
+    capacity.batchBytes = static_cast<std::size_t>(scanBatchSize) * sizeof(CombinationResult);
+    capacity.maxResultSlots = sizeof(CombinationResult) > 0 ? capacity.freeBytes / sizeof(CombinationResult) : 0;
+    capacity.freePercent = capacity.totalBytes > 0
+                               ? (100.0 * static_cast<double>(capacity.freeBytes) /
+                                  static_cast<double>(capacity.totalBytes))
+                               : 0.0;
+    capacity.batchMultiplier = capacity.batchBytes > 0
+                                   ? static_cast<double>(capacity.freeBytes) / static_cast<double>(capacity.batchBytes)
+                                   : 0.0;
+    return capacity;
+}
+
+__global__ void scan_combinations_kernel(const RelativeModule* modules, const int moduleCount,
+                                         const unsigned long long firstCombinationId, const int combinationCount,
+                                         const int trajectoryCap, const int moduleRetries,
+                                         const unsigned long long baseSeed, CombinationResult* outResults) {
+    const int index = blockIdx.x * blockDim.x + threadIdx.x;
+    if (index >= combinationCount) {
+        return;
+    }
+
+    CombinationResult result{};
+    result.combinationId = firstCombinationId + static_cast<unsigned long long>(index);
+    result.combinationSeed = mix64(baseSeed ^ (result.combinationId * 0x9e3779b97f4a7c15ULL));
+    result.finalState = build_terminal_sink();
+
+    unsigned long long history[kMaxScanHistory] = {0};
+    int historyCount = 0;
+    history[historyCount++] = collapse_hash(hash_state_core(result.finalState));
+
+    for (int step = 0; step < trajectoryCap; ++step) {
+        const Hash128 stateHash = hash_state_core(result.finalState);
+        bool advanced = false;
+        SearchState nextState{};
+        int chosenModuleIndex = -1;
+        for (int attempt = 0; attempt < moduleRetries; ++attempt) {
+            ++result.steps;
+            const unsigned long long choiceHash =
+                mix64(result.combinationSeed ^ stateHash.lo ^
+                      (stateHash.hi + static_cast<unsigned long long>(attempt) * 0x94d049bb133111ebULL));
+            const int moduleIndex = static_cast<int>(choiceHash % static_cast<unsigned long long>(moduleCount));
+            if (build_predecessor(result.finalState, modules[moduleIndex], dCardLimits, &nextState)) {
+                advanced = true;
+                chosenModuleIndex = moduleIndex;
+                ++result.tricks;
+                break;
+            }
+        }
+        if (!advanced) {
+            result.stopReason = kDeadEnd;
+            break;
+        }
+
+        if (result.storedTraceLength < kStoredTraceLimit) {
+            result.moduleTrace[result.storedTraceLength++] = static_cast<std::uint32_t>(chosenModuleIndex);
+        } else {
+            result.traceTruncated = 1;
+        }
+
+        ++result.steps;
+        result.finalState = nextState;
+        const unsigned long long collapsed = collapse_hash(hash_state_core(result.finalState));
+        bool looped = false;
+        for (int seenIndex = 0; seenIndex < historyCount; ++seenIndex) {
+            if (history[seenIndex] == collapsed) {
+                looped = true;
+                break;
+            }
+        }
+        if (looped) {
+            result.stopReason = kLoop;
+            break;
+        }
+        if (historyCount < kMaxScanHistory) {
+            history[historyCount++] = collapsed;
+        }
+        result.stopReason = kCap;
+    }
+
+    outResults[index] = result;
+}
+
 float coupling_weight(const RelativeModule& lhs, const RelativeModule& rhs) {
     const int lhsSwing = static_cast<int>(lhs.playedCounts[1]) - static_cast<int>(lhs.playedCounts[0]);
     const int rhsSwing = static_cast<int>(rhs.playedCounts[1]) - static_cast<int>(rhs.playedCounts[0]);
@@ -713,6 +946,86 @@ float coupling_weight(const RelativeModule& lhs, const RelativeModule& rhs) {
     const float pressureTerm = 1.0f / (1.0f + static_cast<float>(pressure));
     const float handoffTerm = lhs.winnerRelative == rhs.winnerRelative ? 1.1f : 0.95f;
     return balanceTerm * pressureTerm * handoffTerm;
+}
+
+const char* stop_reason_label(const std::uint8_t stopReason) {
+    switch (stopReason) {
+    case kDeadEnd:
+        return "dead-end";
+    case kLoop:
+        return "loop";
+    case kCap:
+        return "cap";
+    default:
+        return "unknown";
+    }
+}
+
+bool better_combination_result(const CombinationResult& lhs, const CombinationResult& rhs) {
+    if (lhs.tricks != rhs.tricks) {
+        return lhs.tricks > rhs.tricks;
+    }
+    if (lhs.steps != rhs.steps) {
+        return lhs.steps > rhs.steps;
+    }
+    if (lhs.stopReason != rhs.stopReason) {
+        return lhs.stopReason > rhs.stopReason;
+    }
+    return lhs.combinationId < rhs.combinationId;
+}
+
+void consider_top_result(std::vector<CombinationResult>& topResults, const CombinationResult& candidate,
+                         const int topK) {
+    topResults.push_back(candidate);
+    std::sort(topResults.begin(), topResults.end(), [](const CombinationResult& lhs, const CombinationResult& rhs) {
+        return better_combination_result(lhs, rhs);
+    });
+    if (static_cast<int>(topResults.size()) > topK) {
+        topResults.resize(topK);
+    }
+}
+
+ScanSummary run_combination_scan(const DeviceContext& device, const Options& options) {
+    ScanSummary summary{};
+    summary.topResults.reserve(options.scanTopK);
+    summary.capacity = query_gpu_capacity(options.scanBatchSize);
+
+    const auto startedAt = std::chrono::steady_clock::now();
+
+    CombinationResult* deviceResults = nullptr;
+    CUDA_CHECK(cudaMalloc(&deviceResults, static_cast<std::size_t>(options.scanBatchSize) * sizeof(CombinationResult)));
+    std::vector<CombinationResult> hostResults(options.scanBatchSize);
+
+    for (unsigned long long firstId = 0; firstId < options.combinationScanCount; firstId += options.scanBatchSize) {
+        const int batchCount = static_cast<int>(std::min<unsigned long long>(
+            static_cast<unsigned long long>(options.scanBatchSize), options.combinationScanCount - firstId));
+        const int threads = 128;
+        const int blocks = (batchCount + threads - 1) / threads;
+        scan_combinations_kernel<<<blocks, threads>>>(device.modules, device.moduleCount, firstId, batchCount,
+                                                      options.scanTrajectoryCap, options.scanModuleRetries,
+                                                      options.combinationSeed, deviceResults);
+        CUDA_CHECK(cudaGetLastError());
+        CUDA_CHECK(cudaDeviceSynchronize());
+        CUDA_CHECK(cudaMemcpy(hostResults.data(), deviceResults, static_cast<std::size_t>(batchCount) * sizeof(CombinationResult),
+                              cudaMemcpyDeviceToHost));
+
+        for (int index = 0; index < batchCount; ++index) {
+            const CombinationResult& result = hostResults[index];
+            ++summary.tested;
+            summary.infinite += result.stopReason == kLoop ? 1ULL : 0ULL;
+            summary.totalSteps += result.steps;
+            summary.totalTricks += result.tricks;
+            consider_top_result(summary.topResults, result, options.scanTopK);
+        }
+    }
+
+    CUDA_CHECK(cudaFree(deviceResults));
+    const auto finishedAt = std::chrono::steady_clock::now();
+    summary.scanElapsedSeconds = std::chrono::duration<double>(finishedAt - startedAt).count();
+    summary.combinationsPerSecond = summary.scanElapsedSeconds > 0.0
+                                        ? static_cast<double>(summary.tested) / summary.scanElapsedSeconds
+                                        : 0.0;
+    return summary;
 }
 
 std::vector<float> run_eigen_demo(const std::vector<RelativeModule>& modules, const int iterations) {
@@ -771,6 +1084,283 @@ std::vector<float> run_eigen_demo(const std::vector<RelativeModule>& modules, co
     return vector;
 }
 
+std::uint8_t next_leader_after_module(const std::uint8_t currentLeader, const RelativeModule& module) {
+    return static_cast<std::uint8_t>(currentLeader ^ module.winnerRelative);
+}
+
+int net_swing_after_module(const std::uint8_t currentLeader, const RelativeModule& module) {
+    const std::uint8_t absoluteWinner = next_leader_after_module(currentLeader, module);
+    const int transfer = static_cast<int>(module.playedCounts[module.winnerRelative ^ 1U]);
+    return absoluteWinner == 0 ? transfer : -transfer;
+}
+
+double cycle_candidate_score(const CycleCandidate& candidate);
+
+std::vector<std::uint8_t> cycle_leader_prefix(const std::vector<std::uint32_t>& moduleIndices,
+                                              const std::uint8_t startLeader,
+                                              const std::vector<RelativeModule>& modules) {
+    std::vector<std::uint8_t> leaders(moduleIndices.size() + 1, startLeader);
+    for (std::size_t index = 0; index < moduleIndices.size(); ++index) {
+        leaders[index + 1] = next_leader_after_module(leaders[index], modules[moduleIndices[index]]);
+    }
+    return leaders;
+}
+
+std::int32_t cycle_net_swing(const std::vector<std::uint32_t>& moduleIndices, const std::uint8_t startLeader,
+                             const std::vector<RelativeModule>& modules) {
+    std::uint8_t leader = startLeader;
+    std::int32_t swing = 0;
+    for (const std::uint32_t moduleIndex : moduleIndices) {
+        swing += net_swing_after_module(leader, modules[moduleIndex]);
+        leader = next_leader_after_module(leader, modules[moduleIndex]);
+    }
+    return swing;
+}
+
+double cycle_coupling_score(const std::vector<std::uint32_t>& moduleIndices, const std::vector<RelativeModule>& modules) {
+    if (moduleIndices.empty()) {
+        return 0.0;
+    }
+    double score = 0.0;
+    for (std::size_t index = 1; index < moduleIndices.size(); ++index) {
+        score += coupling_weight(modules[moduleIndices[index - 1]], modules[moduleIndices[index]]);
+    }
+    if (moduleIndices.size() > 1) {
+        score += coupling_weight(modules[moduleIndices.back()], modules[moduleIndices.front()]);
+    }
+    return score;
+}
+
+bool cycle_period_repeats(const std::vector<std::uint32_t>& moduleIndices, const int period) {
+    if (period <= 0 || moduleIndices.size() % static_cast<std::size_t>(period) != 0) {
+        return false;
+    }
+    for (std::size_t index = 0; index < moduleIndices.size(); ++index) {
+        if (moduleIndices[index] != moduleIndices[index % static_cast<std::size_t>(period)]) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<std::uint32_t> rotate_cycle_sequence(const std::vector<std::uint32_t>& moduleIndices, const int offset) {
+    std::vector<std::uint32_t> rotated;
+    rotated.reserve(moduleIndices.size());
+    for (std::size_t index = 0; index < moduleIndices.size(); ++index) {
+        rotated.push_back(moduleIndices[(static_cast<std::size_t>(offset) + index) % moduleIndices.size()]);
+    }
+    return rotated;
+}
+
+CycleCandidate normalize_closed_cycle_candidate(const CycleCandidate& candidate,
+                                                const std::vector<RelativeModule>& modules) {
+    CycleCandidate normalized = candidate;
+    if (candidate.moduleIndices.empty()) {
+        normalized.primitivePeriod = 0;
+        return normalized;
+    }
+
+    int primitivePeriod = static_cast<int>(candidate.moduleIndices.size());
+    for (int period = 1; period <= primitivePeriod; ++period) {
+        if (!cycle_period_repeats(candidate.moduleIndices, period)) {
+            continue;
+        }
+        const std::vector<std::uint32_t> prefix(candidate.moduleIndices.begin(), candidate.moduleIndices.begin() + period);
+        const std::vector<std::uint8_t> leaders = cycle_leader_prefix(prefix, candidate.startLeader, modules);
+        if (leaders.back() == candidate.startLeader && cycle_net_swing(prefix, candidate.startLeader, modules) == 0) {
+            primitivePeriod = period;
+            break;
+        }
+    }
+
+    std::vector<std::uint32_t> primitive(candidate.moduleIndices.begin(),
+                                         candidate.moduleIndices.begin() + primitivePeriod);
+    const std::vector<std::uint8_t> leaders = cycle_leader_prefix(primitive, candidate.startLeader, modules);
+    std::vector<std::uint32_t> bestRotation = primitive;
+    std::uint8_t bestStartLeader = candidate.startLeader;
+    for (int offset = 1; offset < primitivePeriod; ++offset) {
+        std::vector<std::uint32_t> rotated = rotate_cycle_sequence(primitive, offset);
+        if (rotated < bestRotation) {
+            bestRotation = std::move(rotated);
+            bestStartLeader = leaders[offset];
+        }
+    }
+
+    normalized.moduleIndices = std::move(bestRotation);
+    normalized.startLeader = bestStartLeader;
+    normalized.nextLeader = bestStartLeader;
+    normalized.primitivePeriod = static_cast<std::uint16_t>(normalized.moduleIndices.size());
+    normalized.netSwing = cycle_net_swing(normalized.moduleIndices, normalized.startLeader, modules);
+    normalized.couplingScore = cycle_coupling_score(normalized.moduleIndices, modules);
+    normalized.score = cycle_candidate_score(normalized);
+    return normalized;
+}
+
+CycleInventoryProfile analyze_cycle_inventory(const CycleCandidate& candidate,
+                                             const std::vector<RelativeModule>& modules) {
+    CycleInventoryProfile profile{};
+    std::uint8_t leader = candidate.startLeader;
+    for (const std::uint32_t moduleIndex : candidate.moduleIndices) {
+        const RelativeModule& module = modules[moduleIndex];
+        for (int cardIndex = 0; cardIndex < module.length; ++cardIndex) {
+            const std::uint8_t absoluteOwner = static_cast<std::uint8_t>(leader ^ module.owners[cardIndex]);
+            const std::uint8_t rank = module.ranks[cardIndex];
+            ++profile.rankCounts[rank];
+            ++profile.playerRankCounts[absoluteOwner][rank];
+            ++profile.playerTotals[absoluteOwner];
+        }
+        leader = next_leader_after_module(leader, module);
+    }
+
+    profile.valid = leader == candidate.startLeader && candidate.netSwing == 0;
+    for (int rank = 0; rank < kRankCount && profile.valid; ++rank) {
+        profile.valid = profile.rankCounts[rank] <= static_cast<int>(kCardLimits[rank]);
+    }
+    for (int player = 0; player < 2 && profile.valid; ++player) {
+        profile.valid = profile.playerTotals[player] <= 26;
+    }
+    return profile;
+}
+
+double cycle_candidate_score(const CycleCandidate& candidate) {
+    return static_cast<double>(candidate.moduleIndices.size()) * 100.0 + candidate.couplingScore * 10.0 -
+           static_cast<double>(iabs(candidate.netSwing)) * 8.0 +
+           (candidate.nextLeader == candidate.startLeader ? 3.0 : 0.0);
+}
+
+bool better_cycle_candidate(const CycleCandidate& lhs, const CycleCandidate& rhs) {
+    if (lhs.moduleIndices.size() != rhs.moduleIndices.size()) {
+        return lhs.moduleIndices.size() > rhs.moduleIndices.size();
+    }
+    if (lhs.score != rhs.score) {
+        return lhs.score > rhs.score;
+    }
+    if (lhs.netSwing != rhs.netSwing) {
+        return iabs(lhs.netSwing) < iabs(rhs.netSwing);
+    }
+    return lhs.moduleIndices < rhs.moduleIndices;
+}
+
+bool is_closed_cycle_candidate(const CycleCandidate& candidate) {
+    return candidate.moduleIndices.size() > 1 && candidate.netSwing == 0 && candidate.nextLeader == candidate.startLeader;
+}
+
+void consider_top_cycle(std::vector<CycleCandidate>& topCycles, const CycleCandidate& candidate, const int topK) {
+    for (CycleCandidate& existing : topCycles) {
+        if (existing.startLeader == candidate.startLeader && existing.moduleIndices == candidate.moduleIndices) {
+            if (better_cycle_candidate(candidate, existing)) {
+                existing = candidate;
+            }
+            std::sort(topCycles.begin(), topCycles.end(), [](const CycleCandidate& lhs, const CycleCandidate& rhs) {
+                return better_cycle_candidate(lhs, rhs);
+            });
+            return;
+        }
+    }
+    topCycles.push_back(candidate);
+    std::sort(topCycles.begin(), topCycles.end(), [](const CycleCandidate& lhs, const CycleCandidate& rhs) {
+        return better_cycle_candidate(lhs, rhs);
+    });
+    if (static_cast<int>(topCycles.size()) > topK) {
+        topCycles.resize(topK);
+    }
+}
+
+std::vector<std::vector<int>> build_module_neighbor_table(const std::vector<RelativeModule>& modules,
+                                                          const int branchFactor) {
+    const int limit = std::max(1, std::min(branchFactor, static_cast<int>(modules.size())));
+    std::vector<std::vector<int>> neighbors(modules.size());
+    std::vector<std::pair<float, int>> scored;
+    scored.reserve(modules.size());
+    for (std::size_t row = 0; row < modules.size(); ++row) {
+        scored.clear();
+        for (std::size_t col = 0; col < modules.size(); ++col) {
+            scored.emplace_back(coupling_weight(modules[row], modules[col]), static_cast<int>(col));
+        }
+        std::partial_sort(scored.begin(), scored.begin() + limit, scored.end(),
+                          [](const std::pair<float, int>& lhs, const std::pair<float, int>& rhs) {
+                              if (lhs.first != rhs.first) {
+                                  return lhs.first > rhs.first;
+                              }
+                              return lhs.second < rhs.second;
+                          });
+        neighbors[row].reserve(limit);
+        for (int index = 0; index < limit; ++index) {
+            neighbors[row].push_back(scored[index].second);
+        }
+    }
+    return neighbors;
+}
+
+CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& modules, const Options& options) {
+    CycleSearchSummary summary{};
+    summary.searchedDepth = options.cycleSearchDepth;
+    summary.beamWidth = options.cycleBeamWidth;
+    summary.branchFactor = std::max(1, std::min(options.cycleBranchFactor, static_cast<int>(modules.size())));
+    summary.topCycles.reserve(options.cycleTopK);
+
+    const auto startedAt = std::chrono::steady_clock::now();
+    const std::vector<std::vector<int>> neighbors = build_module_neighbor_table(modules, summary.branchFactor);
+
+    std::vector<CycleCandidate> frontier;
+    frontier.reserve(modules.size());
+    for (std::size_t moduleIndex = 0; moduleIndex < modules.size(); ++moduleIndex) {
+        CycleCandidate candidate{};
+        candidate.moduleIndices.push_back(static_cast<std::uint32_t>(moduleIndex));
+        candidate.startLeader = 0;
+        candidate.nextLeader = next_leader_after_module(candidate.startLeader, modules[moduleIndex]);
+        candidate.netSwing = net_swing_after_module(candidate.startLeader, modules[moduleIndex]);
+        candidate.score = cycle_candidate_score(candidate);
+        frontier.push_back(std::move(candidate));
+    }
+    std::sort(frontier.begin(), frontier.end(), [](const CycleCandidate& lhs, const CycleCandidate& rhs) {
+        return better_cycle_candidate(lhs, rhs);
+    });
+    if (static_cast<int>(frontier.size()) > options.cycleBeamWidth) {
+        frontier.resize(options.cycleBeamWidth);
+    }
+
+    std::vector<CycleCandidate> nextFrontier;
+    for (int depth = 2; depth <= options.cycleSearchDepth && !frontier.empty(); ++depth) {
+        nextFrontier.clear();
+        nextFrontier.reserve(static_cast<std::size_t>(frontier.size()) * summary.branchFactor);
+        for (const CycleCandidate& candidate : frontier) {
+            const int lastIndex = static_cast<int>(candidate.moduleIndices.back());
+            for (const int nextIndex : neighbors[lastIndex]) {
+                CycleCandidate next = candidate;
+                next.moduleIndices.push_back(static_cast<std::uint32_t>(nextIndex));
+                next.couplingScore += coupling_weight(modules[lastIndex], modules[nextIndex]);
+                next.netSwing += net_swing_after_module(candidate.nextLeader, modules[nextIndex]);
+                next.nextLeader = next_leader_after_module(candidate.nextLeader, modules[nextIndex]);
+                if (iabs(next.netSwing) > options.cycleSwingLimit) {
+                    continue;
+                }
+                next.score = cycle_candidate_score(next);
+                if (is_closed_cycle_candidate(next)) {
+                    ++summary.closedCandidates;
+                    const CycleCandidate normalized = normalize_closed_cycle_candidate(next, modules);
+                    const CycleInventoryProfile inventory = analyze_cycle_inventory(normalized, modules);
+                    if (inventory.valid) {
+                        ++summary.inventoryValidCycles;
+                        consider_top_cycle(summary.topCycles, normalized, options.cycleTopK);
+                    }
+                }
+                nextFrontier.push_back(std::move(next));
+            }
+        }
+        std::sort(nextFrontier.begin(), nextFrontier.end(), [](const CycleCandidate& lhs, const CycleCandidate& rhs) {
+            return better_cycle_candidate(lhs, rhs);
+        });
+        if (static_cast<int>(nextFrontier.size()) > options.cycleBeamWidth) {
+            nextFrontier.resize(options.cycleBeamWidth);
+        }
+        frontier.swap(nextFrontier);
+    }
+
+    summary.elapsedSeconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count();
+    return summary;
+}
+
 bool parse_int_arg(const char* text, int* outValue) {
     char* end = nullptr;
     const long value = std::strtol(text, &end, 10);
@@ -778,6 +1368,16 @@ bool parse_int_arg(const char* text, int* outValue) {
         return false;
     }
     *outValue = static_cast<int>(value);
+    return true;
+}
+
+bool parse_u64_arg(const char* text, unsigned long long* outValue) {
+    char* end = nullptr;
+    const unsigned long long value = std::strtoull(text, &end, 10);
+    if (end == text || *end != '\0') {
+        return false;
+    }
+    *outValue = value;
     return true;
 }
 
@@ -792,18 +1392,47 @@ Options parse_options(const int argc, char** argv) {
             }
             ++index;
         };
+        auto require_u64_value = [&](unsigned long long* outValue) {
+            if (index + 1 >= argc || !parse_u64_arg(argv[index + 1], outValue)) {
+                std::cerr << "Invalid value for " << arg << std::endl;
+                std::exit(1);
+            }
+            ++index;
+        };
         if (arg == "--max-expansions") {
             require_value(&options.maxExpansions);
         } else if (arg == "--max-module-depth") {
             require_value(&options.maxModuleDepth);
         } else if (arg == "--max-module-cards") {
             require_value(&options.maxModuleCards);
+        } else if (arg == "--cycle-search-depth") {
+            require_value(&options.cycleSearchDepth);
+        } else if (arg == "--cycle-beam-width") {
+            require_value(&options.cycleBeamWidth);
+        } else if (arg == "--cycle-branch-factor") {
+            require_value(&options.cycleBranchFactor);
+        } else if (arg == "--cycle-top-k") {
+            require_value(&options.cycleTopK);
+        } else if (arg == "--cycle-swing-limit") {
+            require_value(&options.cycleSwingLimit);
         } else if (arg == "--child-limit") {
             require_value(&options.childLimit);
         } else if (arg == "--hash-slots") {
             require_value(&options.hashSlots);
         } else if (arg == "--eigen-iters") {
             require_value(&options.eigenIterations);
+        } else if (arg == "--combination-scan") {
+            require_u64_value(&options.combinationScanCount);
+        } else if (arg == "--scan-batch-size") {
+            require_value(&options.scanBatchSize);
+        } else if (arg == "--scan-top-k") {
+            require_value(&options.scanTopK);
+        } else if (arg == "--trajectory-cap") {
+            require_value(&options.scanTrajectoryCap);
+        } else if (arg == "--scan-retries") {
+            require_value(&options.scanModuleRetries);
+        } else if (arg == "--scan-seed") {
+            require_u64_value(&options.combinationSeed);
         } else if (arg == "--print-modules") {
             options.printModules = true;
         } else if (arg == "--no-eigen") {
@@ -813,6 +1442,15 @@ Options parse_options(const int argc, char** argv) {
             std::exit(1);
         }
     }
+    options.cycleSearchDepth = std::max(0, options.cycleSearchDepth);
+    options.cycleBeamWidth = std::max(1, options.cycleBeamWidth);
+    options.cycleBranchFactor = std::max(1, options.cycleBranchFactor);
+    options.cycleTopK = std::max(1, options.cycleTopK);
+    options.cycleSwingLimit = std::max(0, options.cycleSwingLimit);
+    options.scanTopK = std::max(1, options.scanTopK);
+    options.scanBatchSize = std::max(1, options.scanBatchSize);
+    options.scanModuleRetries = std::max(1, options.scanModuleRetries);
+    options.scanTrajectoryCap = std::max(1, std::min(options.scanTrajectoryCap, kMaxScanHistory));
     return options;
 }
 
@@ -822,9 +1460,201 @@ void print_module_table(const std::vector<RelativeModule>& modules) {
     }
 }
 
+std::string bytes_to_string(const std::size_t bytes) {
+    static constexpr const char* kUnits[] = {"B", "KiB", "MiB", "GiB", "TiB"};
+    double value = static_cast<double>(bytes);
+    int unitIndex = 0;
+    while (value >= 1024.0 && unitIndex < 4) {
+        value /= 1024.0;
+        ++unitIndex;
+    }
+    std::ostringstream stream;
+    stream << std::fixed << std::setprecision(unitIndex == 0 ? 0 : 2) << value << ' ' << kUnits[unitIndex];
+    return stream.str();
+}
+
+std::string counts_to_string_int(const int* counts) {
+    std::ostringstream stream;
+    stream << "S:" << counts[kSpot] << " J:" << counts[kJack] << " Q:" << counts[kQueen] << " K:" << counts[kKing]
+           << " A:" << counts[kAce];
+    return stream.str();
+}
+
+const char* build_failure_label(const BuildFailureReason reason) {
+    switch (reason) {
+    case kBuildOk:
+        return "ok";
+    case kBuildInvalidTotals:
+        return "invalid-totals";
+    case kBuildInventoryExceeded:
+        return "inventory-exceeded";
+    case kBuildFrontOverflow:
+        return "front-overflow";
+    case kBuildDeckTotalMismatch:
+        return "deck-total-mismatch";
+    case kBuildReplayMismatch:
+        return "replay-mismatch";
+    default:
+        return "unknown";
+    }
+}
+
+FrontierAnalysis analyze_frontier(const SearchState& state, const std::vector<RelativeModule>& modules) {
+    FrontierAnalysis analysis{};
+    analysis.remainingSpots = static_cast<int>(kCardLimits[kSpot]) - static_cast<int>(state.knownCounts[kSpot]);
+    for (int rank = kJack; rank < kRankCount; ++rank) {
+        analysis.remainingFaces += static_cast<int>(kCardLimits[rank]) - static_cast<int>(state.knownCounts[rank]);
+    }
+    analysis.maxAdditionalTricksByFaces = std::max(0, analysis.remainingFaces);
+    analysis.frontHeadroom[0] = kMaxPackedCards - static_cast<int>(state.decks[0].length);
+    analysis.frontHeadroom[1] = kMaxPackedCards - static_cast<int>(state.decks[1].length);
+
+    for (const RelativeModule& module : modules) {
+        const BuildFailureReason reason = diagnose_predecessor_failure(state, module, kCardLimits.data());
+        if (reason == kBuildOk) {
+            ++analysis.validModules;
+        } else {
+            ++analysis.failureCounts[reason];
+        }
+    }
+    return analysis;
+}
+
+void print_frontier_analysis(const FrontierAnalysis& analysis, const SearchState& state) {
+    std::cout << "Best-result frontier analysis:" << std::endl;
+    std::cout << "  valid predecessor modules=" << analysis.validModules << std::endl;
+    std::cout << "  remaining face inventory=" << analysis.remainingFaces
+              << ", remaining spot inventory=" << analysis.remainingSpots << std::endl;
+    std::cout << "  front headroom P1/P2=" << analysis.frontHeadroom[0] << '/' << analysis.frontHeadroom[1]
+              << ", theoretical max depth under current model="
+              << (static_cast<int>(state.depth) + analysis.maxAdditionalTricksByFaces) << std::endl;
+    for (int reason = 1; reason < kBuildFailureCount; ++reason) {
+        std::cout << "  rejected by " << build_failure_label(static_cast<BuildFailureReason>(reason)) << '='
+                  << analysis.failureCounts[reason] << std::endl;
+    }
+}
+
+void print_combination_trace(const CombinationResult& result, const std::vector<RelativeModule>& modules) {
+    SearchState current = build_terminal_sink();
+    std::cout << "  Trace:" << std::endl;
+    for (int index = 0; index < result.storedTraceLength; ++index) {
+        const std::uint32_t moduleIndex = result.moduleTrace[index];
+        if (moduleIndex >= modules.size()) {
+            std::cout << "    " << (index + 1) << ". invalid module index " << moduleIndex << std::endl;
+            return;
+        }
+        SearchState next{};
+        if (!build_predecessor(current, modules[moduleIndex], kCardLimits.data(), &next)) {
+            std::cout << "    " << (index + 1) << ". replay failed for module " << moduleIndex << std::endl;
+            return;
+        }
+        std::cout << "    " << std::setw(2) << (index + 1) << ". module=" << moduleIndex << ' '
+                  << module_to_string(modules[moduleIndex]) << " => " << state_to_string(next) << std::endl;
+        current = next;
+    }
+    if (result.traceTruncated != 0) {
+        std::cout << "    ... trace truncated after " << result.storedTraceLength << " stored tricks" << std::endl;
+    }
+}
+
+void print_cycle_trace(const CycleCandidate& candidate, const std::vector<RelativeModule>& modules) {
+    const int limit = std::min<int>(static_cast<int>(candidate.moduleIndices.size()), kPrintedCycleTraceLimit);
+    std::uint8_t currentLeader = candidate.startLeader;
+    std::int32_t netSwing = 0;
+    std::cout << "  Best cycle trace:" << std::endl;
+    for (int index = 0; index < limit; ++index) {
+        const std::uint32_t moduleIndex = candidate.moduleIndices[index];
+        if (moduleIndex >= modules.size()) {
+            std::cout << "    " << (index + 1) << ". invalid module index " << moduleIndex << std::endl;
+            return;
+        }
+        const RelativeModule& module = modules[moduleIndex];
+        netSwing += net_swing_after_module(currentLeader, module);
+        currentLeader = next_leader_after_module(currentLeader, module);
+        std::cout << "    " << std::setw(2) << (index + 1) << ". module=" << moduleIndex << ' '
+                  << module_to_string(module) << " => next=P" << static_cast<int>(currentLeader + 1)
+                  << " cumulative-swing=" << netSwing << std::endl;
+    }
+    if (static_cast<int>(candidate.moduleIndices.size()) > limit) {
+        std::cout << "    ... trace truncated after " << limit << " of " << candidate.moduleIndices.size()
+                  << " cycle tricks" << std::endl;
+    }
+}
+
+void print_cycle_search_summary(const CycleSearchSummary& summary, const std::vector<RelativeModule>& modules) {
+    std::cout << "Cycle-piece search:" << std::endl;
+    std::cout << "  searched depth=" << summary.searchedDepth << " beam-width=" << summary.beamWidth
+              << " branch-factor=" << summary.branchFactor << std::endl;
+    std::cout << std::fixed << std::setprecision(3) << "  elapsed=" << summary.elapsedSeconds << " s"
+              << std::endl;
+    std::cout << "  closed candidates seen=" << summary.closedCandidates
+              << ", inventory-valid primitive cycles=" << summary.inventoryValidCycles << std::endl;
+    if (summary.topCycles.empty()) {
+        std::cout << "  no closed module cycles found under the current beam limits" << std::endl;
+        return;
+    }
+    std::cout << "  top closed cycle candidates:" << std::endl;
+    for (std::size_t index = 0; index < summary.topCycles.size(); ++index) {
+        const CycleCandidate& candidate = summary.topCycles[index];
+        const CycleInventoryProfile inventory = analyze_cycle_inventory(candidate, modules);
+        const unsigned long long repeatsFor10k =
+            (10000ULL + static_cast<unsigned long long>(candidate.moduleIndices.size()) - 1ULL) /
+            static_cast<unsigned long long>(candidate.moduleIndices.size());
+        std::cout << "  " << (index + 1) << ". cycle-tricks=" << candidate.moduleIndices.size()
+                  << " repeat-x=" << repeatsFor10k << " => "
+                  << (repeatsFor10k * static_cast<unsigned long long>(candidate.moduleIndices.size()))
+                  << " tricks net-swing=" << candidate.netSwing << " start=P"
+                  << static_cast<int>(candidate.startLeader + 1) << " piece-cards=" << inventory.playerTotals[0]
+                  << '/' << inventory.playerTotals[1] << " ranks{" << counts_to_string_int(inventory.rankCounts)
+                  << "} score=" << std::fixed << std::setprecision(2) << candidate.score << std::endl;
+    }
+    print_cycle_trace(summary.topCycles.front(), modules);
+}
+
+void print_scan_summary(const ScanSummary& summary, const std::vector<RelativeModule>& modules) {
+    std::cout << "Combination scan count: " << summary.tested << std::endl;
+    std::cout << "Total step attempts: " << summary.totalSteps << std::endl;
+    std::cout << "Total accepted tricks: " << summary.totalTricks << std::endl;
+    std::cout << "Infinite trajectories: " << summary.infinite << std::endl;
+    std::cout << std::fixed << std::setprecision(3)
+              << "Scan elapsed: " << summary.scanElapsedSeconds << " s" << std::endl;
+    std::cout << std::fixed << std::setprecision(3)
+              << "Total elapsed: " << summary.totalElapsedSeconds << " s" << std::endl;
+    std::cout << std::fixed << std::setprecision(1)
+              << "Combinations per second: " << summary.combinationsPerSecond << std::endl;
+    std::cout << "GPU memory headroom: " << bytes_to_string(summary.capacity.freeBytes) << " free / "
+              << bytes_to_string(summary.capacity.totalBytes) << " total (" << std::fixed << std::setprecision(1)
+              << summary.capacity.freePercent << "%)" << std::endl;
+    std::cout << "Scaling headroom: ~" << summary.capacity.maxResultSlots << " result slots, about "
+              << std::fixed << std::setprecision(1) << summary.capacity.batchMultiplier
+              << "x the current batch buffer (" << bytes_to_string(summary.capacity.batchBytes) << ")"
+              << std::endl;
+    std::cout << "Top longest trajectories:" << std::endl;
+    for (std::size_t index = 0; index < summary.topResults.size(); ++index) {
+        const CombinationResult& result = summary.topResults[index];
+        std::cout << std::setw(2) << (index + 1) << ". combo=" << result.combinationId << " seed=0x" << std::hex
+                  << result.combinationSeed << std::dec << " steps=" << result.steps
+                  << " tricks=" << result.tricks
+                  << " stop=" << stop_reason_label(result.stopReason) << " "
+                  << state_to_string(result.finalState) << std::endl;
+    }
+
+    if (!summary.topResults.empty()) {
+        print_frontier_analysis(analyze_frontier(summary.topResults.front().finalState, modules),
+                                summary.topResults.front().finalState);
+        const CombinationResult& result = summary.topResults.front();
+        std::cout << "Best combination trace:" << std::endl;
+        std::cout << "  combo=" << result.combinationId << " seed=0x" << std::hex << result.combinationSeed
+                  << std::dec << " steps=" << result.steps << " tricks=" << result.tricks
+                  << " stop=" << stop_reason_label(result.stopReason) << std::endl;
+        print_combination_trace(result, modules);
+    }
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
+    const auto commandStartedAt = std::chrono::steady_clock::now();
     const Options options = parse_options(argc, argv);
     const std::vector<RelativeModule> modules = generate_modules(options.maxModuleDepth, options.maxModuleCards);
     if (modules.empty()) {
@@ -836,7 +1666,24 @@ int main(int argc, char** argv) {
         print_module_table(modules);
     }
 
+    if (options.cycleSearchDepth > 0) {
+        std::cout << "Generated modules: " << modules.size() << std::endl;
+        print_cycle_search_summary(run_cycle_piece_search(modules, options), modules);
+        return 0;
+    }
+
     DeviceContext device = make_device_context(modules, options.hashSlots);
+
+    if (options.combinationScanCount > 0) {
+        std::cout << "Generated modules: " << modules.size() << std::endl;
+        ScanSummary summary = run_combination_scan(device, options);
+        summary.totalElapsedSeconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - commandStartedAt).count();
+        print_scan_summary(summary, modules);
+        release_device_context(device);
+        return 0;
+    }
+
     std::vector<SearchState> stack;
     stack.push_back(build_terminal_sink());
 
