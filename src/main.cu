@@ -6,11 +6,13 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 namespace {
@@ -74,6 +76,11 @@ struct TempPlay {
     std::uint8_t rank = 0;
 };
 
+enum PickupOrder : std::uint8_t {
+    kPickupPlayOrder = 0,
+    kPickupReverseOrder = 1,
+};
+
 struct Options {
     int maxExpansions = 256;
     int maxModuleDepth = 3;
@@ -92,6 +99,8 @@ struct Options {
     int scanModuleRetries = 8;
     unsigned long long combinationScanCount = 0;
     unsigned long long combinationSeed = 0x9e3779b97f4a7c15ULL;
+    PickupOrder pickupOrder = kPickupPlayOrder;
+    bool runPickupRegressionDemo = false;
     bool printModules = false;
     bool runEigenDemo = true;
 };
@@ -147,6 +156,7 @@ struct ScanSummary {
     unsigned long long infinite = 0;
     unsigned long long totalSteps = 0;
     unsigned long long totalTricks = 0;
+    PickupOrder pickupOrder = kPickupPlayOrder;
     double scanElapsedSeconds = 0.0;
     double totalElapsedSeconds = 0.0;
     double combinationsPerSecond = 0.0;
@@ -160,6 +170,8 @@ struct CycleCandidate {
     std::uint8_t startLeader = 0;
     std::uint8_t nextLeader = 0;
     std::uint16_t primitivePeriod = 0;
+    int rankCounts[kRankCount] = {0, 0, 0, 0, 0};
+    int playerTotals[2] = {0, 0};
     double couplingScore = 0.0;
     double score = 0.0;
 };
@@ -171,13 +183,41 @@ struct CycleInventoryProfile {
     bool valid = false;
 };
 
+struct SynthesizedDeckSketch {
+    std::vector<std::uint8_t> activeDecks[2];
+    std::vector<std::uint8_t> decks[2];
+    int fillerCounts[kRankCount] = {0, 0, 0, 0, 0};
+    int exactPeriodMultiplier = 0;
+    bool exactCycle = false;
+    bool valid = false;
+};
+
+struct ForwardValidationResult {
+    bool valid = false;
+    bool repeated = false;
+    bool ended = false;
+    std::uint64_t tricks = 0;
+    std::uint64_t cardPlays = 0;
+    std::uint64_t repeatedAfterTricks = 0;
+    std::uint64_t repeatedAfterCardPlays = 0;
+    int winner = -1;
+    std::string infiniteType;
+    std::string summary;
+};
+
 struct CycleSearchSummary {
     double elapsedSeconds = 0.0;
     int searchedDepth = 0;
     int beamWidth = 0;
     int branchFactor = 0;
+    PickupOrder pickupOrder = kPickupPlayOrder;
     unsigned long long closedCandidates = 0;
     unsigned long long inventoryValidCycles = 0;
+    unsigned long long forwardValidatedCycles = 0;
+    bool hasForwardValidatedCycle = false;
+    CycleCandidate bestForwardValidatedCycle;
+    SynthesizedDeckSketch bestForwardValidatedSketch;
+    ForwardValidationResult bestForwardValidation;
     std::vector<CycleCandidate> topCycles;
 };
 
@@ -374,8 +414,28 @@ __host__ __device__ bool states_equal_core(const SearchState& lhs, const SearchS
     return true;
 }
 
+__host__ __device__ void write_module_capture_order(const RelativeModule& module, const PickupOrder pickupOrder,
+                                                    std::uint8_t* orderedRanks) {
+    for (int index = 0; index < module.length; ++index) {
+        const int sourceIndex = pickupOrder == kPickupReverseOrder ? (module.length - 1 - index) : index;
+        orderedRanks[index] = module.ranks[sourceIndex];
+    }
+}
+
+__host__ __device__ bool deck_front_matches(const PackedDeck& deck, const std::uint8_t* cards, const int count) {
+    if (count > deck.length) {
+        return false;
+    }
+    for (int index = 0; index < count; ++index) {
+        if (deck_get(deck, index) != cards[index]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 __host__ __device__ bool forward_module(const SearchState& predecessor, const RelativeModule& module,
-                                        SearchState* successor) {
+                                        const PickupOrder pickupOrder, SearchState* successor) {
     const std::uint8_t leader = predecessor.nextLeader;
     std::uint8_t played[2] = {0, 0};
     for (int index = 0; index < module.length; ++index) {
@@ -395,16 +455,30 @@ __host__ __device__ bool forward_module(const SearchState& predecessor, const Re
 
     const std::uint8_t winner = static_cast<std::uint8_t>(leader ^ module.winnerRelative);
     const std::uint8_t loser = static_cast<std::uint8_t>(winner ^ 1U);
+    const bool capturedPileBecomesVisible = predecessor.totalCards[winner] == played[winner];
     if (successor->totalCards[loser] < played[loser]) {
         return false;
     }
     successor->totalCards[winner] = static_cast<std::uint8_t>(predecessor.totalCards[winner] + played[loser]);
     successor->totalCards[loser] = static_cast<std::uint8_t>(predecessor.totalCards[loser] - played[loser]);
     for (int rank = 0; rank < kRankCount; ++rank) {
-        if (successor->knownCounts[rank] < module.rankCounts[rank]) {
+        if (!capturedPileBecomesVisible) {
+            if (successor->knownCounts[rank] < module.rankCounts[rank]) {
+                return false;
+            }
+            successor->knownCounts[rank] =
+                static_cast<std::uint8_t>(successor->knownCounts[rank] - module.rankCounts[rank]);
+        }
+    }
+    if (capturedPileBecomesVisible) {
+        if (successor->decks[winner].length != 0) {
             return false;
         }
-        successor->knownCounts[rank] = static_cast<std::uint8_t>(successor->knownCounts[rank] - module.rankCounts[rank]);
+        std::uint8_t captured[kMaxModuleCards] = {0};
+        write_module_capture_order(module, pickupOrder, captured);
+        if (!deck_prepend(successor->decks[winner], captured, module.length)) {
+            return false;
+        }
     }
     successor->nextLeader = winner;
     successor->depth = predecessor.depth > 0 ? static_cast<std::uint8_t>(predecessor.depth - 1U) : 0;
@@ -413,7 +487,8 @@ __host__ __device__ bool forward_module(const SearchState& predecessor, const Re
 }
 
 __host__ __device__ bool build_predecessor(const SearchState& successor, const RelativeModule& module,
-                                           const std::uint8_t* cardLimits, SearchState* predecessor) {
+                                           const std::uint8_t* cardLimits, const PickupOrder pickupOrder,
+                                           SearchState* predecessor) {
     const std::uint8_t leader = static_cast<std::uint8_t>(successor.nextLeader ^ module.winnerRelative);
     const std::uint8_t winner = successor.nextLeader;
 
@@ -430,14 +505,27 @@ __host__ __device__ bool build_predecessor(const SearchState& successor, const R
     if (winnerTotal < 0 || loserTotal < 0 || winnerTotal > 52 || loserTotal > 52) {
         return false;
     }
+    const bool capturedPileBecomesVisible = winnerTotal == static_cast<int>(prependCount[winner]);
+    std::uint8_t captured[kMaxModuleCards] = {0};
+    if (capturedPileBecomesVisible) {
+        write_module_capture_order(module, pickupOrder, captured);
+    }
 
     *predecessor = successor;
+    if (capturedPileBecomesVisible) {
+        if (predecessor->decks[winner].length != module.length ||
+            !deck_front_matches(predecessor->decks[winner], captured, module.length)) {
+            return false;
+        }
+        deck_drop_front(predecessor->decks[winner], module.length);
+    }
     predecessor->totalCards[winner] = static_cast<std::uint8_t>(winnerTotal);
     predecessor->totalCards[loser] = static_cast<std::uint8_t>(loserTotal);
     predecessor->nextLeader = leader;
     predecessor->depth = static_cast<std::uint8_t>(successor.depth + 1U);
     for (int rank = 0; rank < kRankCount; ++rank) {
-        const int updated = static_cast<int>(successor.knownCounts[rank]) + static_cast<int>(module.rankCounts[rank]);
+        const int updated = static_cast<int>(successor.knownCounts[rank]) +
+                            static_cast<int>(capturedPileBecomesVisible ? 0 : module.rankCounts[rank]);
         if (updated > cardLimits[rank]) {
             return false;
         }
@@ -453,11 +541,11 @@ __host__ __device__ bool build_predecessor(const SearchState& successor, const R
     predecessor->score = compute_score(*predecessor);
 
     SearchState replay{};
-    return forward_module(*predecessor, module, &replay) && states_equal_core(replay, successor);
+    return forward_module(*predecessor, module, pickupOrder, &replay) && states_equal_core(replay, successor);
 }
 
 BuildFailureReason diagnose_predecessor_failure(const SearchState& successor, const RelativeModule& module,
-                                                const std::uint8_t* cardLimits) {
+                                                const std::uint8_t* cardLimits, const PickupOrder pickupOrder) {
     const std::uint8_t leader = static_cast<std::uint8_t>(successor.nextLeader ^ module.winnerRelative);
     const std::uint8_t winner = successor.nextLeader;
 
@@ -474,14 +562,27 @@ BuildFailureReason diagnose_predecessor_failure(const SearchState& successor, co
     if (winnerTotal < 0 || loserTotal < 0 || winnerTotal > 52 || loserTotal > 52) {
         return kBuildInvalidTotals;
     }
+    const bool capturedPileBecomesVisible = winnerTotal == static_cast<int>(prependCount[winner]);
+    std::uint8_t captured[kMaxModuleCards] = {0};
+    if (capturedPileBecomesVisible) {
+        write_module_capture_order(module, pickupOrder, captured);
+    }
 
     SearchState predecessor = successor;
+    if (capturedPileBecomesVisible) {
+        if (predecessor.decks[winner].length != module.length ||
+            !deck_front_matches(predecessor.decks[winner], captured, module.length)) {
+            return kBuildReplayMismatch;
+        }
+        deck_drop_front(predecessor.decks[winner], module.length);
+    }
     predecessor.totalCards[winner] = static_cast<std::uint8_t>(winnerTotal);
     predecessor.totalCards[loser] = static_cast<std::uint8_t>(loserTotal);
     predecessor.nextLeader = leader;
     predecessor.depth = static_cast<std::uint8_t>(successor.depth + 1U);
     for (int rank = 0; rank < kRankCount; ++rank) {
-        const int updated = static_cast<int>(successor.knownCounts[rank]) + static_cast<int>(module.rankCounts[rank]);
+        const int updated = static_cast<int>(successor.knownCounts[rank]) +
+                            static_cast<int>(capturedPileBecomesVisible ? 0 : module.rankCounts[rank]);
         if (updated > cardLimits[rank]) {
             return kBuildInventoryExceeded;
         }
@@ -496,8 +597,9 @@ BuildFailureReason diagnose_predecessor_failure(const SearchState& successor, co
     }
 
     SearchState replay{};
-    return forward_module(predecessor, module, &replay) && states_equal_core(replay, successor) ? kBuildOk
-                                                                                                  : kBuildReplayMismatch;
+    return forward_module(predecessor, module, pickupOrder, &replay) && states_equal_core(replay, successor)
+               ? kBuildOk
+               : kBuildReplayMismatch;
 }
 
 __device__ bool seen_or_insert_hash(const Hash128 hash, unsigned long long* visitedLo, unsigned long long* visitedHi,
@@ -520,6 +622,7 @@ __device__ bool seen_or_insert_hash(const Hash128 hash, unsigned long long* visi
 __global__ void expand_predecessors_kernel(const SearchState* states, const int stateCount, const RelativeModule* modules,
                                            const int moduleCount, unsigned long long* visitedLo,
                                            unsigned long long* visitedHi, const int hashSlots,
+                                           const std::uint8_t pickupOrder,
                                            KernelResult* outResults) {
     __shared__ std::uint8_t sharedLimits[kRankCount];
     if (threadIdx.x < kRankCount) {
@@ -553,7 +656,7 @@ __global__ void expand_predecessors_kernel(const SearchState* states, const int 
     }
 
     SearchState predecessor{};
-    if (!build_predecessor(successor, module, sharedLimits, &predecessor)) {
+    if (!build_predecessor(successor, module, sharedLimits, static_cast<PickupOrder>(pickupOrder), &predecessor)) {
         return;
     }
 
@@ -780,6 +883,99 @@ __host__ __device__ SearchState build_terminal_sink() {
     return sink;
 }
 
+PackedDeck make_packed_deck(const std::vector<std::uint8_t>& cards) {
+    PackedDeck deck{};
+    for (std::size_t index = 0; index < cards.size(); ++index) {
+        deck_set(deck, static_cast<int>(index), cards[index]);
+    }
+    deck.length = static_cast<std::uint8_t>(cards.size());
+    return deck;
+}
+
+RelativeModule make_relative_module(const std::vector<TempPlay>& plays, const std::uint8_t winner) {
+    RelativeModule candidate{};
+    candidate.length = static_cast<std::uint8_t>(plays.size());
+    candidate.winnerRelative = winner;
+    for (std::size_t index = 0; index < plays.size(); ++index) {
+        candidate.owners[index] = plays[index].owner;
+        candidate.ranks[index] = plays[index].rank;
+        ++candidate.playedCounts[plays[index].owner];
+        ++candidate.rankCounts[plays[index].rank];
+    }
+    candidate.hash = hash_relative_module(plays, winner);
+    return candidate;
+}
+
+SearchState build_pickup_regression_predecessor() {
+    SearchState predecessor{};
+    predecessor.decks[0] = make_packed_deck({kQueen, kSpot});
+    predecessor.decks[1] = make_packed_deck({kSpot, kJack});
+    predecessor.totalCards[0] = 50;
+    predecessor.totalCards[1] = 2;
+    predecessor.knownCounts[kSpot] = 2;
+    predecessor.knownCounts[kJack] = 1;
+    predecessor.knownCounts[kQueen] = 1;
+    predecessor.nextLeader = 0;
+    predecessor.depth = 1;
+    predecessor.score = compute_score(predecessor);
+    return predecessor;
+}
+
+bool run_pickup_regression_demo() {
+    const RelativeModule module = make_relative_module(
+        {{0, kQueen}, {1, kSpot}, {1, kJack}, {0, kSpot}}, 1);
+    if (!validate_relative_module(module)) {
+        std::cerr << "Pickup regression harness failed: crafted module is invalid." << std::endl;
+        return false;
+    }
+
+    const SearchState predecessor = build_pickup_regression_predecessor();
+    SearchState successorPlay{};
+    SearchState successorReverse{};
+    const bool playOk = forward_module(predecessor, module, kPickupPlayOrder, &successorPlay);
+    const bool reverseOk = forward_module(predecessor, module, kPickupReverseOrder, &successorReverse);
+    if (!playOk || !reverseOk) {
+        std::cerr << "Pickup regression harness failed: forward replay did not succeed under both pickup rules."
+                  << std::endl;
+        return false;
+    }
+
+    SearchState rebuiltPlay{};
+    SearchState rebuiltReverse{};
+    SearchState crossPlay{};
+    SearchState crossReverse{};
+    const bool roundTripPlay =
+        build_predecessor(successorPlay, module, kCardLimits.data(), kPickupPlayOrder, &rebuiltPlay);
+    const bool roundTripReverse =
+        build_predecessor(successorReverse, module, kCardLimits.data(), kPickupReverseOrder, &rebuiltReverse);
+    const bool crossPlayAccepted =
+        build_predecessor(successorPlay, module, kCardLimits.data(), kPickupReverseOrder, &crossPlay);
+    const bool crossReverseAccepted =
+        build_predecessor(successorReverse, module, kCardLimits.data(), kPickupPlayOrder, &crossReverse);
+
+    const bool statesDiverged = !states_equal_core(successorPlay, successorReverse);
+    const bool playRoundTripMatches = roundTripPlay && states_equal_core(predecessor, rebuiltPlay) &&
+                                      predecessor.depth == rebuiltPlay.depth;
+    const bool reverseRoundTripMatches = roundTripReverse && states_equal_core(predecessor, rebuiltReverse) &&
+                                         predecessor.depth == rebuiltReverse.depth;
+    const bool crossRejected = !crossPlayAccepted && !crossReverseAccepted;
+
+    std::cout << "Pickup-order regression harness:" << std::endl;
+    std::cout << "  scenario: winner starts with exactly the cards consumed by the trick, so the captured pile becomes the new visible front" << std::endl;
+    std::cout << "  module: " << module_to_string(module) << std::endl;
+    std::cout << "  predecessor: " << state_to_string(predecessor) << std::endl;
+    std::cout << "  successor under play order:    " << state_to_string(successorPlay) << std::endl;
+    std::cout << "  successor under reverse order: " << state_to_string(successorReverse) << std::endl;
+    std::cout << "  diverged successor state: " << (statesDiverged ? "yes" : "no") << std::endl;
+    std::cout << "  play-order round trip: " << (playRoundTripMatches ? "yes" : "no") << std::endl;
+    std::cout << "  reverse-order round trip: " << (reverseRoundTripMatches ? "yes" : "no") << std::endl;
+    std::cout << "  cross-order rebuild rejected: " << (crossRejected ? "yes" : "no") << std::endl;
+
+    const bool passed = statesDiverged && playRoundTripMatches && reverseRoundTripMatches && crossRejected;
+    std::cout << "  result: " << (passed ? "PASS" : "FAIL") << std::endl;
+    return passed;
+}
+
 bool is_goal_state(const SearchState& state) {
     if (state.totalCards[0] != 26 || state.totalCards[1] != 26) {
         return false;
@@ -833,13 +1029,14 @@ void release_device_context(DeviceContext& context) {
     context = {};
 }
 
-std::vector<KernelResult> get_predecessors(const DeviceContext& context, const SearchState& state) {
+std::vector<KernelResult> get_predecessors(const DeviceContext& context, const SearchState& state,
+                                           const PickupOrder pickupOrder) {
     CUDA_CHECK(cudaMemcpy(context.states, &state, sizeof(SearchState), cudaMemcpyHostToDevice));
     const int threads = 128;
     const int blocks = (context.moduleCount + threads - 1) / threads;
     expand_predecessors_kernel<<<blocks, threads>>>(context.states, 1, context.modules, context.moduleCount,
                                                     context.visitedLo, context.visitedHi, context.hashSlots,
-                                                    context.results);
+                                                    static_cast<std::uint8_t>(pickupOrder), context.results);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -866,7 +1063,8 @@ GpuCapacity query_gpu_capacity(const int scanBatchSize) {
 __global__ void scan_combinations_kernel(const RelativeModule* modules, const int moduleCount,
                                          const unsigned long long firstCombinationId, const int combinationCount,
                                          const int trajectoryCap, const int moduleRetries,
-                                         const unsigned long long baseSeed, CombinationResult* outResults) {
+                                         const unsigned long long baseSeed, const std::uint8_t pickupOrder,
+                                         CombinationResult* outResults) {
     const int index = blockIdx.x * blockDim.x + threadIdx.x;
     if (index >= combinationCount) {
         return;
@@ -892,7 +1090,8 @@ __global__ void scan_combinations_kernel(const RelativeModule* modules, const in
                 mix64(result.combinationSeed ^ stateHash.lo ^
                       (stateHash.hi + static_cast<unsigned long long>(attempt) * 0x94d049bb133111ebULL));
             const int moduleIndex = static_cast<int>(choiceHash % static_cast<unsigned long long>(moduleCount));
-            if (build_predecessor(result.finalState, modules[moduleIndex], dCardLimits, &nextState)) {
+            if (build_predecessor(result.finalState, modules[moduleIndex], dCardLimits,
+                                  static_cast<PickupOrder>(pickupOrder), &nextState)) {
                 advanced = true;
                 chosenModuleIndex = moduleIndex;
                 ++result.tricks;
@@ -987,6 +1186,7 @@ void consider_top_result(std::vector<CombinationResult>& topResults, const Combi
 
 ScanSummary run_combination_scan(const DeviceContext& device, const Options& options) {
     ScanSummary summary{};
+    summary.pickupOrder = options.pickupOrder;
     summary.topResults.reserve(options.scanTopK);
     summary.capacity = query_gpu_capacity(options.scanBatchSize);
 
@@ -1003,7 +1203,8 @@ ScanSummary run_combination_scan(const DeviceContext& device, const Options& opt
         const int blocks = (batchCount + threads - 1) / threads;
         scan_combinations_kernel<<<blocks, threads>>>(device.modules, device.moduleCount, firstId, batchCount,
                                                       options.scanTrajectoryCap, options.scanModuleRetries,
-                                                      options.combinationSeed, deviceResults);
+                                                      options.combinationSeed,
+                                                      static_cast<std::uint8_t>(options.pickupOrder), deviceResults);
         CUDA_CHECK(cudaGetLastError());
         CUDA_CHECK(cudaDeviceSynchronize());
         CUDA_CHECK(cudaMemcpy(hostResults.data(), deviceResults, static_cast<std::size_t>(batchCount) * sizeof(CombinationResult),
@@ -1094,7 +1295,60 @@ int net_swing_after_module(const std::uint8_t currentLeader, const RelativeModul
     return absoluteWinner == 0 ? transfer : -transfer;
 }
 
+const char* pickup_order_name(const PickupOrder order) {
+    switch (order) {
+        case kPickupReverseOrder:
+            return "reverse";
+        case kPickupPlayOrder:
+        default:
+            return "play";
+    }
+}
+
 double cycle_candidate_score(const CycleCandidate& candidate);
+
+void clear_cycle_inventory(CycleCandidate* candidate) {
+    for (int rank = 0; rank < kRankCount; ++rank) {
+        candidate->rankCounts[rank] = 0;
+    }
+    candidate->playerTotals[0] = 0;
+    candidate->playerTotals[1] = 0;
+}
+
+void accumulate_cycle_inventory(CycleCandidate* candidate, const std::uint8_t leader,
+                                const RelativeModule& module) {
+    for (int cardIndex = 0; cardIndex < module.length; ++cardIndex) {
+        const std::uint8_t owner = static_cast<std::uint8_t>(leader ^ module.owners[cardIndex]);
+        const std::uint8_t rank = module.ranks[cardIndex];
+        ++candidate->rankCounts[rank];
+        ++candidate->playerTotals[owner];
+    }
+}
+
+void rebuild_cycle_inventory(CycleCandidate* candidate, const std::vector<RelativeModule>& modules) {
+    clear_cycle_inventory(candidate);
+    std::uint8_t leader = candidate->startLeader;
+    for (const std::uint32_t moduleIndex : candidate->moduleIndices) {
+        accumulate_cycle_inventory(candidate, leader, modules[moduleIndex]);
+        leader = next_leader_after_module(leader, modules[moduleIndex]);
+    }
+}
+
+int cycle_total_touched_cards(const CycleCandidate& candidate) {
+    return candidate.playerTotals[0] + candidate.playerTotals[1];
+}
+
+int cycle_rank_overflow(const CycleCandidate& candidate) {
+    int overflow = 0;
+    for (int rank = 0; rank < kRankCount; ++rank) {
+        overflow += std::max(0, candidate.rankCounts[rank] - static_cast<int>(kCardLimits[rank]));
+    }
+    return overflow;
+}
+
+int cycle_player_overflow(const CycleCandidate& candidate) {
+    return std::max(0, candidate.playerTotals[0] - 26) + std::max(0, candidate.playerTotals[1] - 26);
+}
 
 std::vector<std::uint8_t> cycle_leader_prefix(const std::vector<std::uint32_t>& moduleIndices,
                                               const std::uint8_t startLeader,
@@ -1175,22 +1429,22 @@ CycleCandidate normalize_closed_cycle_candidate(const CycleCandidate& candidate,
 
     std::vector<std::uint32_t> primitive(candidate.moduleIndices.begin(),
                                          candidate.moduleIndices.begin() + primitivePeriod);
-    const std::vector<std::uint8_t> leaders = cycle_leader_prefix(primitive, candidate.startLeader, modules);
     std::vector<std::uint32_t> bestRotation = primitive;
-    std::uint8_t bestStartLeader = candidate.startLeader;
     for (int offset = 1; offset < primitivePeriod; ++offset) {
         std::vector<std::uint32_t> rotated = rotate_cycle_sequence(primitive, offset);
         if (rotated < bestRotation) {
             bestRotation = std::move(rotated);
-            bestStartLeader = leaders[offset];
         }
     }
 
     normalized.moduleIndices = std::move(bestRotation);
-    normalized.startLeader = bestStartLeader;
-    normalized.nextLeader = bestStartLeader;
+    // Closed relative module cycles are valid under either absolute player labeling.
+    // Canonicalize to P1 start so player-swap mirror cycles collapse into one key.
+    normalized.startLeader = 0;
+    normalized.nextLeader = 0;
     normalized.primitivePeriod = static_cast<std::uint16_t>(normalized.moduleIndices.size());
     normalized.netSwing = cycle_net_swing(normalized.moduleIndices, normalized.startLeader, modules);
+    rebuild_cycle_inventory(&normalized, modules);
     normalized.couplingScore = cycle_coupling_score(normalized.moduleIndices, modules);
     normalized.score = cycle_candidate_score(normalized);
     return normalized;
@@ -1222,21 +1476,423 @@ CycleInventoryProfile analyze_cycle_inventory(const CycleCandidate& candidate,
     return profile;
 }
 
+struct UnionFind {
+    std::vector<int> parent;
+    std::vector<int> rank;
+
+    explicit UnionFind(const int size) : parent(size), rank(size, 0) {
+        for (int index = 0; index < size; ++index) {
+            parent[index] = index;
+        }
+    }
+
+    int find(const int value) {
+        if (parent[value] != value) {
+            parent[value] = find(parent[value]);
+        }
+        return parent[value];
+    }
+
+    void unite(const int lhs, const int rhs) {
+        int leftRoot = find(lhs);
+        int rightRoot = find(rhs);
+        if (leftRoot == rightRoot) {
+            return;
+        }
+        if (rank[leftRoot] < rank[rightRoot]) {
+            std::swap(leftRoot, rightRoot);
+        }
+        parent[rightRoot] = leftRoot;
+        if (rank[leftRoot] == rank[rightRoot]) {
+            ++rank[leftRoot];
+        }
+    }
+};
+
+template <typename ValueT>
+void append_pile_to_bottom(std::deque<ValueT> decks[2], const std::vector<ValueT>& pile, const std::uint8_t winner,
+                           const PickupOrder pickupOrder) {
+    if (pickupOrder == kPickupReverseOrder) {
+        for (auto iterator = pile.rbegin(); iterator != pile.rend(); ++iterator) {
+            decks[winner].push_back(*iterator);
+        }
+        return;
+    }
+    for (const ValueT& value : pile) {
+        decks[winner].push_back(value);
+    }
+}
+
+bool apply_module_to_exact_decks(std::deque<std::uint8_t> decks[2], std::uint8_t* leader,
+                                 const RelativeModule& module, const PickupOrder pickupOrder) {
+    std::vector<std::uint8_t> pile;
+    pile.reserve(module.length);
+    const std::uint8_t trickLeader = *leader;
+    for (int index = 0; index < module.length; ++index) {
+        const std::uint8_t owner = static_cast<std::uint8_t>(trickLeader ^ module.owners[index]);
+        if (decks[owner].empty()) {
+            return false;
+        }
+        const std::uint8_t card = decks[owner].front();
+        decks[owner].pop_front();
+        if (card != module.ranks[index]) {
+            return false;
+        }
+        pile.push_back(card);
+    }
+    const std::uint8_t winner = static_cast<std::uint8_t>(trickLeader ^ module.winnerRelative);
+    append_pile_to_bottom(decks, pile, winner, pickupOrder);
+    *leader = winner;
+    return true;
+}
+
+bool simulate_cycle_exact_periods(const CycleCandidate& candidate, const std::vector<RelativeModule>& modules,
+                                  const std::vector<std::uint8_t> fullDecks[2], const int periodMultiplier,
+                                  const PickupOrder pickupOrder) {
+    std::deque<std::uint8_t> decks[2] = {
+        std::deque<std::uint8_t>(fullDecks[0].begin(), fullDecks[0].end()),
+        std::deque<std::uint8_t>(fullDecks[1].begin(), fullDecks[1].end()),
+    };
+    std::uint8_t leader = candidate.startLeader;
+    for (int repeat = 0; repeat < periodMultiplier; ++repeat) {
+        for (const std::uint32_t moduleIndex : candidate.moduleIndices) {
+            if (moduleIndex >= modules.size() ||
+                !apply_module_to_exact_decks(decks, &leader, modules[moduleIndex], pickupOrder)) {
+                return false;
+            }
+        }
+    }
+    return leader == candidate.startLeader && std::vector<std::uint8_t>(decks[0].begin(), decks[0].end()) == fullDecks[0] &&
+           std::vector<std::uint8_t>(decks[1].begin(), decks[1].end()) == fullDecks[1];
+}
+
+bool assign_cycle_root_ranks_recursive(const std::vector<int>& roots, const std::vector<int>& rootSizes,
+                                       const int index, int remainingCounts[kRankCount],
+                                       std::vector<int>* rootRanks) {
+    if (index >= static_cast<int>(roots.size())) {
+        return true;
+    }
+    const int root = roots[index];
+    const int size = rootSizes[root];
+    for (int rank = 0; rank < kRankCount; ++rank) {
+        if (remainingCounts[rank] < size) {
+            continue;
+        }
+        remainingCounts[rank] -= size;
+        (*rootRanks)[root] = rank;
+        if (assign_cycle_root_ranks_recursive(roots, rootSizes, index + 1, remainingCounts, rootRanks)) {
+            return true;
+        }
+        (*rootRanks)[root] = -1;
+        remainingCounts[rank] += size;
+    }
+    return false;
+}
+
+SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candidate,
+                                                   const std::vector<RelativeModule>& modules,
+                                                   const PickupOrder pickupOrder) {
+    SynthesizedDeckSketch sketch{};
+    const CycleInventoryProfile inventory = analyze_cycle_inventory(candidate, modules);
+    if (!inventory.valid) {
+        return sketch;
+    }
+
+    constexpr int totalTokens = 52;
+    constexpr int playerDeckSize = 26;
+    const int maxPeriodMultiplier = 32;
+    for (int periodMultiplier = 1; periodMultiplier <= maxPeriodMultiplier; ++periodMultiplier) {
+        std::deque<int> tokenDecks[2];
+        std::vector<int> tokenRank(totalTokens, -1);
+        std::vector<bool> tokenTouched(totalTokens, false);
+        for (int player = 0; player < 2; ++player) {
+            const int offset = player * playerDeckSize;
+            for (int index = 0; index < playerDeckSize; ++index) {
+                tokenDecks[player].push_back(offset + index);
+            }
+        }
+
+        std::uint8_t leader = candidate.startLeader;
+        bool periodValid = true;
+        for (int repeat = 0; repeat < periodMultiplier && periodValid; ++repeat) {
+            for (const std::uint32_t moduleIndex : candidate.moduleIndices) {
+                if (moduleIndex >= modules.size()) {
+                    periodValid = false;
+                    break;
+                }
+                const RelativeModule& module = modules[moduleIndex];
+                std::vector<int> pile;
+                pile.reserve(module.length);
+                const std::uint8_t trickLeader = leader;
+                for (int cardIndex = 0; cardIndex < module.length; ++cardIndex) {
+                    const std::uint8_t owner = static_cast<std::uint8_t>(trickLeader ^ module.owners[cardIndex]);
+                    if (tokenDecks[owner].empty()) {
+                        periodValid = false;
+                        break;
+                    }
+                    const int token = tokenDecks[owner].front();
+                    tokenDecks[owner].pop_front();
+                    if (tokenRank[token] != -1 && tokenRank[token] != module.ranks[cardIndex]) {
+                        periodValid = false;
+                        break;
+                    }
+                    tokenRank[token] = module.ranks[cardIndex];
+                    tokenTouched[token] = true;
+                    pile.push_back(token);
+                }
+                if (!periodValid) {
+                    break;
+                }
+                const std::uint8_t winner = static_cast<std::uint8_t>(trickLeader ^ module.winnerRelative);
+                append_pile_to_bottom(tokenDecks, pile, winner, pickupOrder);
+                leader = winner;
+            }
+        }
+        if (!periodValid || leader != candidate.startLeader || static_cast<int>(tokenDecks[0].size()) != playerDeckSize ||
+            static_cast<int>(tokenDecks[1].size()) != playerDeckSize) {
+            continue;
+        }
+
+        UnionFind dsu(totalTokens);
+        for (int player = 0; player < 2; ++player) {
+            const int offset = player * playerDeckSize;
+            for (int index = 0; index < playerDeckSize; ++index) {
+                dsu.unite(offset + index, tokenDecks[player][index]);
+            }
+        }
+
+        std::vector<int> classRank(totalTokens, -1);
+        bool rankValid = true;
+        for (int token = 0; token < totalTokens; ++token) {
+            if (tokenRank[token] < 0) {
+                continue;
+            }
+            const int root = dsu.find(token);
+            if (classRank[root] == -1) {
+                classRank[root] = tokenRank[token];
+            } else if (classRank[root] != tokenRank[token]) {
+                rankValid = false;
+                break;
+            }
+        }
+        if (!rankValid) {
+            continue;
+        }
+
+        std::vector<int> rootSizes(totalTokens, 0);
+        for (int token = 0; token < totalTokens; ++token) {
+            ++rootSizes[dsu.find(token)];
+        }
+
+        int remainingCounts[kRankCount] = {static_cast<int>(kCardLimits[0]), static_cast<int>(kCardLimits[1]),
+                                           static_cast<int>(kCardLimits[2]), static_cast<int>(kCardLimits[3]),
+                                           static_cast<int>(kCardLimits[4])};
+        std::vector<int> unassignedRoots;
+        bool countsValid = true;
+        for (int root = 0; root < totalTokens; ++root) {
+            if (dsu.find(root) != root) {
+                continue;
+            }
+            if (classRank[root] >= 0) {
+                remainingCounts[classRank[root]] -= rootSizes[root];
+                if (remainingCounts[classRank[root]] < 0) {
+                    countsValid = false;
+                    break;
+                }
+            } else {
+                unassignedRoots.push_back(root);
+            }
+        }
+        if (!countsValid) {
+            continue;
+        }
+        std::sort(unassignedRoots.begin(), unassignedRoots.end(), [&](const int lhs, const int rhs) {
+            return rootSizes[lhs] > rootSizes[rhs];
+        });
+        if (!assign_cycle_root_ranks_recursive(unassignedRoots, rootSizes, 0, remainingCounts, &classRank)) {
+            continue;
+        }
+
+        SynthesizedDeckSketch candidateSketch{};
+        candidateSketch.exactCycle = true;
+        candidateSketch.exactPeriodMultiplier = periodMultiplier;
+        for (int player = 0; player < 2; ++player) {
+            const int offset = player * playerDeckSize;
+            candidateSketch.decks[player].reserve(playerDeckSize);
+            for (int index = 0; index < playerDeckSize; ++index) {
+                const int token = offset + index;
+                const int rank = classRank[dsu.find(token)];
+                if (rank < 0 || rank >= kRankCount) {
+                    countsValid = false;
+                    break;
+                }
+                candidateSketch.decks[player].push_back(static_cast<std::uint8_t>(rank));
+                if (tokenTouched[token]) {
+                    candidateSketch.activeDecks[player].push_back(static_cast<std::uint8_t>(rank));
+                } else {
+                    ++candidateSketch.fillerCounts[rank];
+                }
+            }
+            if (!countsValid) {
+                break;
+            }
+        }
+        if (!countsValid ||
+            !simulate_cycle_exact_periods(candidate, modules, candidateSketch.decks, periodMultiplier, pickupOrder)) {
+            continue;
+        }
+        candidateSketch.valid = true;
+        return candidateSketch;
+    }
+    return sketch;
+}
+
+std::string forward_state_key(const std::deque<std::uint8_t> decks[2], const std::vector<std::uint8_t>& pile,
+                              const std::int8_t attacker, const std::uint8_t coverRemaining,
+                              const std::uint8_t currentPlayer) {
+    std::string key;
+    key.reserve(decks[0].size() + decks[1].size() + pile.size() + 16);
+    key.push_back(static_cast<char>('0' + currentPlayer));
+    key.push_back(static_cast<char>('0' + (attacker + 1)));
+    key.push_back(static_cast<char>('0' + coverRemaining));
+    key.push_back('|');
+    for (const std::uint8_t card : decks[0]) {
+        key.push_back(rank_symbol(card));
+    }
+    key.push_back('|');
+    for (const std::uint8_t card : decks[1]) {
+        key.push_back(rank_symbol(card));
+    }
+    key.push_back('|');
+    for (const std::uint8_t card : pile) {
+        key.push_back(rank_symbol(card));
+    }
+    return key;
+}
+
+ForwardValidationResult validate_forward_solution(const CycleCandidate& candidate,
+                                                  const SynthesizedDeckSketch& sketch,
+                                                  const PickupOrder pickupOrder) {
+    ForwardValidationResult result{};
+    if (!sketch.valid) {
+        result.summary = "No concrete deck was available for forward validation.";
+        return result;
+    }
+
+    std::deque<std::uint8_t> decks[2] = {
+        std::deque<std::uint8_t>(sketch.decks[0].begin(), sketch.decks[0].end()),
+        std::deque<std::uint8_t>(sketch.decks[1].begin(), sketch.decks[1].end()),
+    };
+    std::vector<std::uint8_t> pile;
+    pile.reserve(52);
+    std::uint8_t currentPlayer = candidate.startLeader;
+    std::int8_t attacker = -1;
+    std::uint8_t coverRemaining = 0;
+
+    std::unordered_map<std::string, std::pair<std::uint64_t, std::uint64_t>> seenStates;
+    while (result.cardPlays < 200000 && result.tricks < 100000) {
+        const std::string key = forward_state_key(decks, pile, attacker, coverRemaining, currentPlayer);
+        const auto [it, inserted] = seenStates.emplace(key, std::make_pair(result.tricks, result.cardPlays));
+        if (!inserted) {
+            result.valid = true;
+            result.repeated = true;
+            result.infiniteType = "full-state cycle";
+            result.repeatedAfterTricks = result.tricks - it->second.first;
+            result.repeatedAfterCardPlays = result.cardPlays - it->second.second;
+            std::ostringstream stream;
+            stream << "Forward validation repeated the exact full game state after " << result.repeatedAfterTricks
+                   << " tricks and " << result.repeatedAfterCardPlays << " card plays, so this is an infinite cyclic solution.";
+            result.summary = stream.str();
+            return result;
+        }
+
+        if (decks[currentPlayer].empty()) {
+            result.valid = true;
+            result.ended = true;
+            result.winner = currentPlayer ^ 1U;
+            result.infiniteType = "finite";
+            std::ostringstream stream;
+            stream << "Forward validation reached a terminal winner after " << result.tricks
+                   << " tricks and " << result.cardPlays << " card plays.";
+            result.summary = stream.str();
+            return result;
+        }
+
+        const std::uint8_t card = decks[currentPlayer].front();
+        decks[currentPlayer].pop_front();
+        pile.push_back(card);
+        ++result.cardPlays;
+
+        if (is_face(card)) {
+            attacker = static_cast<std::int8_t>(currentPlayer);
+            coverRemaining = static_cast<std::uint8_t>(cover_cards(card));
+            currentPlayer ^= 1U;
+            continue;
+        }
+
+        if (coverRemaining > 0) {
+            --coverRemaining;
+            if (coverRemaining == 0) {
+                if (attacker < 0) {
+                    result.summary = "Forward validation hit an invalid challenge state.";
+                    return result;
+                }
+                const std::uint8_t winner = static_cast<std::uint8_t>(attacker);
+                append_pile_to_bottom(decks, pile, winner, pickupOrder);
+                pile.clear();
+                ++result.tricks;
+                attacker = -1;
+                currentPlayer = winner;
+            }
+            continue;
+        }
+
+        currentPlayer ^= 1U;
+    }
+
+    result.summary = "Forward validation stopped at the safety cap before reaching an ending or a repeated full state.";
+    return result;
+}
+
 double cycle_candidate_score(const CycleCandidate& candidate) {
-    return static_cast<double>(candidate.moduleIndices.size()) * 100.0 + candidate.couplingScore * 10.0 -
-           static_cast<double>(iabs(candidate.netSwing)) * 8.0 +
-           (candidate.nextLeader == candidate.startLeader ? 3.0 : 0.0);
+    const int touchedCards = cycle_total_touched_cards(candidate);
+    const int rankOverflow = cycle_rank_overflow(candidate);
+    const int playerOverflow = cycle_player_overflow(candidate);
+    const int playerImbalance = iabs(candidate.playerTotals[0] - candidate.playerTotals[1]);
+    const bool inventoryFitsSingleDeck = rankOverflow == 0 && playerOverflow == 0;
+    const bool leaderClosed = candidate.nextLeader == candidate.startLeader;
+
+    double score = 0.0;
+    score -= static_cast<double>(rankOverflow) * 5000.0;
+    score -= static_cast<double>(playerOverflow) * 2500.0;
+    score -= static_cast<double>(iabs(candidate.netSwing)) * 180.0;
+    score -= static_cast<double>(playerImbalance) * 24.0;
+    score -= static_cast<double>(touchedCards) * 10.0;
+    score += static_cast<double>(candidate.moduleIndices.size()) * 18.0;
+    score += candidate.couplingScore * 6.0;
+    score += leaderClosed ? 900.0 : 0.0;
+    score += inventoryFitsSingleDeck ? 300.0 : 0.0;
+    return score;
 }
 
 bool better_cycle_candidate(const CycleCandidate& lhs, const CycleCandidate& rhs) {
-    if (lhs.moduleIndices.size() != rhs.moduleIndices.size()) {
-        return lhs.moduleIndices.size() > rhs.moduleIndices.size();
-    }
     if (lhs.score != rhs.score) {
         return lhs.score > rhs.score;
     }
+    if (cycle_rank_overflow(lhs) != cycle_rank_overflow(rhs)) {
+        return cycle_rank_overflow(lhs) < cycle_rank_overflow(rhs);
+    }
+    if (cycle_player_overflow(lhs) != cycle_player_overflow(rhs)) {
+        return cycle_player_overflow(lhs) < cycle_player_overflow(rhs);
+    }
     if (lhs.netSwing != rhs.netSwing) {
         return iabs(lhs.netSwing) < iabs(rhs.netSwing);
+    }
+    if (cycle_total_touched_cards(lhs) != cycle_total_touched_cards(rhs)) {
+        return cycle_total_touched_cards(lhs) < cycle_total_touched_cards(rhs);
+    }
+    if (lhs.moduleIndices.size() != rhs.moduleIndices.size()) {
+        return lhs.moduleIndices.size() > rhs.moduleIndices.size();
     }
     return lhs.moduleIndices < rhs.moduleIndices;
 }
@@ -1297,6 +1953,7 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
     summary.searchedDepth = options.cycleSearchDepth;
     summary.beamWidth = options.cycleBeamWidth;
     summary.branchFactor = std::max(1, std::min(options.cycleBranchFactor, static_cast<int>(modules.size())));
+    summary.pickupOrder = options.pickupOrder;
     summary.topCycles.reserve(options.cycleTopK);
 
     const auto startedAt = std::chrono::steady_clock::now();
@@ -1310,6 +1967,7 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
         candidate.startLeader = 0;
         candidate.nextLeader = next_leader_after_module(candidate.startLeader, modules[moduleIndex]);
         candidate.netSwing = net_swing_after_module(candidate.startLeader, modules[moduleIndex]);
+        accumulate_cycle_inventory(&candidate, candidate.startLeader, modules[moduleIndex]);
         candidate.score = cycle_candidate_score(candidate);
         frontier.push_back(std::move(candidate));
     }
@@ -1331,6 +1989,7 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
                 next.moduleIndices.push_back(static_cast<std::uint32_t>(nextIndex));
                 next.couplingScore += coupling_weight(modules[lastIndex], modules[nextIndex]);
                 next.netSwing += net_swing_after_module(candidate.nextLeader, modules[nextIndex]);
+                accumulate_cycle_inventory(&next, candidate.nextLeader, modules[nextIndex]);
                 next.nextLeader = next_leader_after_module(candidate.nextLeader, modules[nextIndex]);
                 if (iabs(next.netSwing) > options.cycleSwingLimit) {
                     continue;
@@ -1343,6 +2002,22 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
                     if (inventory.valid) {
                         ++summary.inventoryValidCycles;
                         consider_top_cycle(summary.topCycles, normalized, options.cycleTopK);
+                        const SynthesizedDeckSketch sketch =
+                            synthesize_cycle_deck_sketch(normalized, modules, options.pickupOrder);
+                        if (sketch.valid) {
+                            const ForwardValidationResult validation =
+                                validate_forward_solution(normalized, sketch, options.pickupOrder);
+                            if (validation.valid) {
+                                ++summary.forwardValidatedCycles;
+                                if (!summary.hasForwardValidatedCycle ||
+                                    better_cycle_candidate(normalized, summary.bestForwardValidatedCycle)) {
+                                    summary.hasForwardValidatedCycle = true;
+                                    summary.bestForwardValidatedCycle = normalized;
+                                    summary.bestForwardValidatedSketch = sketch;
+                                    summary.bestForwardValidation = validation;
+                                }
+                            }
+                        }
                     }
                 }
                 nextFrontier.push_back(std::move(next));
@@ -1381,6 +2056,19 @@ bool parse_u64_arg(const char* text, unsigned long long* outValue) {
     return true;
 }
 
+bool parse_pickup_order_arg(const char* text, PickupOrder* outValue) {
+    const std::string_view value = text;
+    if (value == "play") {
+        *outValue = kPickupPlayOrder;
+        return true;
+    }
+    if (value == "reverse") {
+        *outValue = kPickupReverseOrder;
+        return true;
+    }
+    return false;
+}
+
 Options parse_options(const int argc, char** argv) {
     Options options;
     for (int index = 1; index < argc; ++index) {
@@ -1395,6 +2083,13 @@ Options parse_options(const int argc, char** argv) {
         auto require_u64_value = [&](unsigned long long* outValue) {
             if (index + 1 >= argc || !parse_u64_arg(argv[index + 1], outValue)) {
                 std::cerr << "Invalid value for " << arg << std::endl;
+                std::exit(1);
+            }
+            ++index;
+        };
+        auto require_pickup_order = [&](PickupOrder* outValue) {
+            if (index + 1 >= argc || !parse_pickup_order_arg(argv[index + 1], outValue)) {
+                std::cerr << "Invalid value for " << arg << ": expected play or reverse" << std::endl;
                 std::exit(1);
             }
             ++index;
@@ -1433,6 +2128,10 @@ Options parse_options(const int argc, char** argv) {
             require_value(&options.scanModuleRetries);
         } else if (arg == "--scan-seed") {
             require_u64_value(&options.combinationSeed);
+        } else if (arg == "--pickup-order") {
+            require_pickup_order(&options.pickupOrder);
+        } else if (arg == "--pickup-regression-demo") {
+            options.runPickupRegressionDemo = true;
         } else if (arg == "--print-modules") {
             options.printModules = true;
         } else if (arg == "--no-eigen") {
@@ -1480,6 +2179,15 @@ std::string counts_to_string_int(const int* counts) {
     return stream.str();
 }
 
+std::string ranks_to_string(const std::vector<std::uint8_t>& ranks) {
+    std::string output;
+    output.reserve(ranks.size());
+    for (const std::uint8_t rank : ranks) {
+        output.push_back(rank_symbol(rank));
+    }
+    return output;
+}
+
 const char* build_failure_label(const BuildFailureReason reason) {
     switch (reason) {
     case kBuildOk:
@@ -1499,7 +2207,8 @@ const char* build_failure_label(const BuildFailureReason reason) {
     }
 }
 
-FrontierAnalysis analyze_frontier(const SearchState& state, const std::vector<RelativeModule>& modules) {
+FrontierAnalysis analyze_frontier(const SearchState& state, const std::vector<RelativeModule>& modules,
+                                  const PickupOrder pickupOrder) {
     FrontierAnalysis analysis{};
     analysis.remainingSpots = static_cast<int>(kCardLimits[kSpot]) - static_cast<int>(state.knownCounts[kSpot]);
     for (int rank = kJack; rank < kRankCount; ++rank) {
@@ -1510,7 +2219,7 @@ FrontierAnalysis analyze_frontier(const SearchState& state, const std::vector<Re
     analysis.frontHeadroom[1] = kMaxPackedCards - static_cast<int>(state.decks[1].length);
 
     for (const RelativeModule& module : modules) {
-        const BuildFailureReason reason = diagnose_predecessor_failure(state, module, kCardLimits.data());
+        const BuildFailureReason reason = diagnose_predecessor_failure(state, module, kCardLimits.data(), pickupOrder);
         if (reason == kBuildOk) {
             ++analysis.validModules;
         } else {
@@ -1534,7 +2243,8 @@ void print_frontier_analysis(const FrontierAnalysis& analysis, const SearchState
     }
 }
 
-void print_combination_trace(const CombinationResult& result, const std::vector<RelativeModule>& modules) {
+void print_combination_trace(const CombinationResult& result, const std::vector<RelativeModule>& modules,
+                             const PickupOrder pickupOrder) {
     SearchState current = build_terminal_sink();
     std::cout << "  Trace:" << std::endl;
     for (int index = 0; index < result.storedTraceLength; ++index) {
@@ -1544,7 +2254,7 @@ void print_combination_trace(const CombinationResult& result, const std::vector<
             return;
         }
         SearchState next{};
-        if (!build_predecessor(current, modules[moduleIndex], kCardLimits.data(), &next)) {
+        if (!build_predecessor(current, modules[moduleIndex], kCardLimits.data(), pickupOrder, &next)) {
             std::cout << "    " << (index + 1) << ". replay failed for module " << moduleIndex << std::endl;
             return;
         }
@@ -1581,14 +2291,102 @@ void print_cycle_trace(const CycleCandidate& candidate, const std::vector<Relati
     }
 }
 
+void print_synthesized_cycle_deck_sketch(const SynthesizedDeckSketch& sketch) {
+    if (!sketch.valid) {
+        std::cout << "  Deck sketch: unable to synthesize a forward-validatable 26/26 arrangement for this cycle" << std::endl;
+        return;
+    }
+    std::cout << "  Exact repeating reservoir:" << std::endl;
+    std::cout << "    closes after " << sketch.exactPeriodMultiplier << " primitive cycle repeat(s)" << std::endl;
+    std::cout << "    P1 touched cards inside the exact loop: " << ranks_to_string(sketch.activeDecks[0]) << std::endl;
+    std::cout << "    P2 touched cards inside the exact loop: " << ranks_to_string(sketch.activeDecks[1]) << std::endl;
+    std::cout << "  Example full 26/26 validation deck:" << std::endl;
+    std::cout << "    meaning: the touched cards above are the exact repeating reservoir; the remaining cards stay buried outside the validated loop" << std::endl;
+    std::cout << "    P1: " << ranks_to_string(sketch.decks[0]) << std::endl;
+    std::cout << "    P2: " << ranks_to_string(sketch.decks[1]) << std::endl;
+    std::cout << "    cards left outside the repeating reservoir: {" << counts_to_string_int(sketch.fillerCounts) << "}"
+              << std::endl;
+}
+
+void print_plain_language_scan_summary(const ScanSummary& summary) {
+    std::cout << "Plain-English Summary:" << std::endl;
+    std::cout << "  We tested " << summary.tested << " backward game fragments looking for long runs from the chosen endgame sink." << std::endl;
+    std::cout << "  Reverse predecessor replay assumed pickup-order=" << pickup_order_name(summary.pickupOrder)
+              << "." << std::endl;
+    if (!summary.topResults.empty()) {
+        const CombinationResult& best = summary.topResults.front();
+        std::cout << "  The best fragment lasted " << best.tricks << " tricks before this model ran out of legal predecessor moves." << std::endl;
+    }
+    std::cout << "  This scan is a short-range diagnostic tool. It cannot reach very long games once all 16 face cards have been materialized in the current reverse-prefix model." << std::endl;
+}
+
+void print_plain_language_cycle_summary(const CycleSearchSummary& summary, const std::vector<RelativeModule>& modules) {
+    std::cout << "Plain-English Summary:" << std::endl;
+    std::cout << "  We searched for small repeating trick patterns that can be looped again and again instead of walking backward from a fixed ending." << std::endl;
+    std::cout << "  Exact replay assumed pickup-order=" << pickup_order_name(summary.pickupOrder) << "." << std::endl;
+    if (!summary.topCycles.empty()) {
+        const CycleCandidate& best = summary.topCycles.front();
+        const unsigned long long repeatsFor10k =
+            (10000ULL + static_cast<unsigned long long>(best.moduleIndices.size()) - 1ULL) /
+            static_cast<unsigned long long>(best.moduleIndices.size());
+        std::cout << "  The strongest retained repeating pattern is " << best.moduleIndices.size()
+                  << " tricks long, and repeating it about " << repeatsFor10k << " times reaches at least 10,000 tricks." << std::endl;
+        const CycleInventoryProfile inventory = analyze_cycle_inventory(best, modules);
+        std::cout << "  One period of that pattern fits inside a legal 52-card deck footprint of "
+                  << inventory.playerTotals[0] << "/" << inventory.playerTotals[1] << " cards for P1/P2." << std::endl;
+        if (summary.hasForwardValidatedCycle) {
+            const CycleCandidate& concrete = summary.bestForwardValidatedCycle;
+            if (better_cycle_candidate(best, concrete) && best.moduleIndices != concrete.moduleIndices) {
+                std::cout << "  The raw #1 microcycle is still heuristic, but a lower-ranked candidate does survive exact forward replay." << std::endl;
+            } else {
+                std::cout << "  We then built a concrete full deck for that same top candidate and ran it forward." << std::endl;
+            }
+            std::cout << "  That concrete solution uses a " << concrete.moduleIndices.size() << "-trick microcycle and "
+                      << summary.bestForwardValidatedSketch.exactPeriodMultiplier
+                      << " microcycle repeat(s) per exact full-deck loop." << std::endl;
+            std::cout << "  Result: " << summary.bestForwardValidation.summary << std::endl;
+        } else {
+            std::cout << "  We do not yet have a concrete forward replay among the inventory-valid candidates from this run." << std::endl;
+        }
+    } else {
+        std::cout << "  This run did not find a closed repeating pattern under the current search limits." << std::endl;
+    }
+    std::cout << "  These are cycle-piece candidates: strong evidence for repeatable behavior, but not yet a full proof that every reservoir order detail has been solved." << std::endl;
+}
+
+void print_forward_validation_summary(const ForwardValidationResult& validation) {
+    std::cout << "  Forward replay check:" << std::endl;
+    if (!validation.valid) {
+        std::cout << "    status: not validated" << std::endl;
+        std::cout << "    detail: " << validation.summary << std::endl;
+        return;
+    }
+    std::cout << "    infinite-type: " << (validation.repeated ? validation.infiniteType : "finite") << std::endl;
+    std::cout << "    actual forward tricks: " << validation.tricks << std::endl;
+    std::cout << "    actual forward card plays: " << validation.cardPlays << std::endl;
+    if (validation.repeated) {
+        std::cout << "    repeated after: " << validation.repeatedAfterTricks << " tricks / "
+                  << validation.repeatedAfterCardPlays << " card plays" << std::endl;
+    }
+    if (validation.ended) {
+        std::cout << "    reached terminal end: yes, winner=P" << (validation.winner + 1) << std::endl;
+    } else {
+        std::cout << "    reached terminal end: no" << std::endl;
+    }
+    std::cout << "    detail: " << validation.summary << std::endl;
+}
+
 void print_cycle_search_summary(const CycleSearchSummary& summary, const std::vector<RelativeModule>& modules) {
+    print_plain_language_cycle_summary(summary, modules);
     std::cout << "Cycle-piece search:" << std::endl;
     std::cout << "  searched depth=" << summary.searchedDepth << " beam-width=" << summary.beamWidth
               << " branch-factor=" << summary.branchFactor << std::endl;
+    std::cout << "  exact pickup-order=" << pickup_order_name(summary.pickupOrder) << std::endl;
     std::cout << std::fixed << std::setprecision(3) << "  elapsed=" << summary.elapsedSeconds << " s"
               << std::endl;
     std::cout << "  closed candidates seen=" << summary.closedCandidates
-              << ", inventory-valid primitive cycles=" << summary.inventoryValidCycles << std::endl;
+              << ", inventory-valid primitive cycles=" << summary.inventoryValidCycles
+              << ", forward-valid exact cycles=" << summary.forwardValidatedCycles << std::endl;
     if (summary.topCycles.empty()) {
         std::cout << "  no closed module cycles found under the current beam limits" << std::endl;
         return;
@@ -1608,10 +2406,35 @@ void print_cycle_search_summary(const CycleSearchSummary& summary, const std::ve
                   << '/' << inventory.playerTotals[1] << " ranks{" << counts_to_string_int(inventory.rankCounts)
                   << "} score=" << std::fixed << std::setprecision(2) << candidate.score << std::endl;
     }
-    print_cycle_trace(summary.topCycles.front(), modules);
+    const CycleCandidate& explainedCandidate =
+        summary.hasForwardValidatedCycle ? summary.bestForwardValidatedCycle : summary.topCycles.front();
+    const SynthesizedDeckSketch sketch =
+        summary.hasForwardValidatedCycle ? summary.bestForwardValidatedSketch
+                                        : synthesize_cycle_deck_sketch(explainedCandidate, modules, summary.pickupOrder);
+    const ForwardValidationResult validation =
+        summary.hasForwardValidatedCycle ? summary.bestForwardValidation
+                                        : validate_forward_solution(explainedCandidate, sketch, summary.pickupOrder);
+    std::cout << "  Top solution explained:" << std::endl;
+    if (summary.hasForwardValidatedCycle) {
+        std::cout << "    using the strongest exact forward-validatable cycle found in this run" << std::endl;
+    } else {
+        std::cout << "    using retained candidate #: 1" << std::endl;
+    }
+    std::cout << "    candidate trick-period: " << explainedCandidate.moduleIndices.size() << std::endl;
+    std::cout << "    projected long-run size: at least 10000 tricks by repetition" << std::endl;
+    print_forward_validation_summary(validation);
+    if (sketch.valid && sketch.exactPeriodMultiplier > 1) {
+        std::cout << "    exact full-deck loop period: "
+                  << (explainedCandidate.moduleIndices.size() * sketch.exactPeriodMultiplier) << " tricks"
+                  << std::endl;
+    }
+    print_synthesized_cycle_deck_sketch(sketch);
+    print_cycle_trace(explainedCandidate, modules);
 }
 
 void print_scan_summary(const ScanSummary& summary, const std::vector<RelativeModule>& modules) {
+    print_plain_language_scan_summary(summary);
+    std::cout << "Pickup order: " << pickup_order_name(summary.pickupOrder) << std::endl;
     std::cout << "Combination scan count: " << summary.tested << std::endl;
     std::cout << "Total step attempts: " << summary.totalSteps << std::endl;
     std::cout << "Total accepted tricks: " << summary.totalTricks << std::endl;
@@ -1640,14 +2463,14 @@ void print_scan_summary(const ScanSummary& summary, const std::vector<RelativeMo
     }
 
     if (!summary.topResults.empty()) {
-        print_frontier_analysis(analyze_frontier(summary.topResults.front().finalState, modules),
+        print_frontier_analysis(analyze_frontier(summary.topResults.front().finalState, modules, summary.pickupOrder),
                                 summary.topResults.front().finalState);
         const CombinationResult& result = summary.topResults.front();
         std::cout << "Best combination trace:" << std::endl;
         std::cout << "  combo=" << result.combinationId << " seed=0x" << std::hex << result.combinationSeed
                   << std::dec << " steps=" << result.steps << " tricks=" << result.tricks
                   << " stop=" << stop_reason_label(result.stopReason) << std::endl;
-        print_combination_trace(result, modules);
+        print_combination_trace(result, modules, summary.pickupOrder);
     }
 }
 
@@ -1656,6 +2479,9 @@ void print_scan_summary(const ScanSummary& summary, const std::vector<RelativeMo
 int main(int argc, char** argv) {
     const auto commandStartedAt = std::chrono::steady_clock::now();
     const Options options = parse_options(argc, argv);
+    if (options.runPickupRegressionDemo) {
+        return run_pickup_regression_demo() ? 0 : 1;
+    }
     const std::vector<RelativeModule> modules = generate_modules(options.maxModuleDepth, options.maxModuleCards);
     if (modules.empty()) {
         std::cerr << "No trick modules generated; raise --max-module-cards or --max-module-depth." << std::endl;
@@ -1704,7 +2530,7 @@ int main(int argc, char** argv) {
             break;
         }
 
-        std::vector<KernelResult> rawChildren = get_predecessors(device, current);
+        std::vector<KernelResult> rawChildren = get_predecessors(device, current, options.pickupOrder);
         std::vector<SearchState> children;
         children.reserve(rawChildren.size());
         for (const KernelResult& result : rawChildren) {
@@ -1726,6 +2552,7 @@ int main(int argc, char** argv) {
     }
 
     std::cout << "Generated modules: " << modules.size() << std::endl;
+    std::cout << "Pickup order: " << pickup_order_name(options.pickupOrder) << std::endl;
     std::cout << "Potential loop hits: " << potentialLoops << std::endl;
     if (foundGoal) {
         std::cout << "Goal state reached." << std::endl;

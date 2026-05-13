@@ -55,3 +55,9 @@ cuda_profile_*
 *.user
 *.cache
 *.tlog
+
+# Generated solver result snapshots
+/scan-results-*.txt
+/cycle-search-results*.txt
+/dfs-results-*.txt
+/pickup-order-regression-demo.txt

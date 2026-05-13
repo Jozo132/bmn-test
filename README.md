@@ -42,17 +42,33 @@ Useful switches:
 - `--cycle-branch-factor N` controls how many coupling neighbors each module expands to in cycle search.
 - `--cycle-top-k N` changes how many closed cycle candidates are reported.
 - `--cycle-swing-limit N` limits how far a cycle candidate may drift from balance before pruning.
+- `--pickup-order play|reverse` changes how a winner places a captured pile on the bottom of their deck across exact replay, reverse predecessor search, and combination scans.
+- `--pickup-regression-demo` runs a deterministic exhausted-winner regression check and exits nonzero if play-order and reverse-order handling stop diverging or stop round-tripping cleanly.
 - `--trajectory-cap N` limits tricks traced per scanned combination.
 - `--scan-retries N` tries up to `N` module choices per step before declaring a dead end.
 - `--scan-batch-size N` controls how many combinations are evaluated per GPU batch.
 - `--scan-top-k N` changes how many longest trajectories are reported.
 - `--scan-seed N` changes the deterministic combination family used by the scanner.
 - Scan reports now include a module trace only for the best combination, plus a frontier diagnosis for that best result.
+- Reports now start with a plain-language summary for non-technical readers.
+- Cycle reports now include one synthesized 26/26 deck sketch for the best validated primitive cycle.
 
 Example cycle-piece search:
 
 ```powershell
 .\build\Release\bmn_mtc_demo.exe --max-module-depth 3 --max-module-cards 12 --cycle-search-depth 128 --cycle-beam-width 512 --cycle-branch-factor 24 --cycle-top-k 10 --cycle-swing-limit 26 --no-eigen
+```
+
+Example cycle-piece search under reverse pickup order:
+
+```powershell
+.\build\Release\bmn_mtc_demo.exe --max-module-depth 3 --max-module-cards 12 --cycle-search-depth 128 --cycle-beam-width 512 --cycle-branch-factor 24 --cycle-top-k 10 --cycle-swing-limit 26 --pickup-order reverse --no-eigen
+```
+
+Example pickup-order regression demo:
+
+```powershell
+.\build\Release\bmn_mtc_demo.exe --pickup-regression-demo
 ```
 
 Example million-combination sweep:
