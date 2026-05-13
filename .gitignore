@@ -1,0 +1,57 @@
+# CMake build trees
+/build/
+/build-*/
+/cmake-build-*/
+/out/
+
+# CMake generated files
+CMakeCache.txt
+CMakeFiles/
+CTestTestfile.cmake
+cmake_install.cmake
+compile_commands.json
+install_manifest.txt
+Testing/
+
+# CMake user configuration
+CMakeUserPresets.json
+
+# Visual Studio and MSVC artifacts
+.vs/
+*.VC.db
+*.VC.opendb
+*.sln
+*.vcxproj
+*.vcxproj.filters
+*.vcxproj.user
+*.pdb
+*.idb
+*.ilk
+*.obj
+*.o
+*.lo
+*.lib
+*.exp
+*.dll
+*.exe
+
+# CUDA / NVCC generated artifacts
+*.cubin
+*.fatbin
+*.fatbin.c
+*.ptx
+*.cudafe*
+*.cu.cpp
+*.cu.obj
+*.gpu
+*.nvprof
+*.nsys-rep
+*.ncu-rep
+cuda_profile_*
+
+# Temporary files
+*.tmp
+*.log
+*.user
+*.cache
+*.tlog
