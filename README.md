@@ -42,6 +42,10 @@ Useful switches:
 - `--cycle-branch-factor N` controls how many coupling neighbors each module expands to in cycle search.
 - `--cycle-top-k N` changes how many closed cycle candidates are reported.
 - `--cycle-swing-limit N` limits how far a cycle candidate may drift from balance before pruning.
+- `--exact-top-k N` changes how many candidates each exact-reservoir pass retains and tests.
+- `--exact-state-cap N` sets the exhaustive exact-state ceiling for each exact-reservoir pass.
+- `--exact-max-piece-cards N` raises or lowers the per-player reservoir footprint allowed for exact enumeration.
+- `--exact-target-piece-cards N` adds a dedicated exact tier pass for matching `N/N` primitive-cycle reservoirs gathered across all inventory-valid closures, not just the default reported top list.
 - `--pickup-order play|reverse` changes how a winner places a captured pile on the bottom of their deck across exact replay, reverse predecessor search, and combination scans.
 - `--pickup-regression-demo` runs a deterministic exhausted-winner regression check and exits nonzero if play-order and reverse-order handling stop diverging or stop round-tripping cleanly.
 - `--trajectory-cap N` limits tricks traced per scanned combination.
@@ -63,6 +67,12 @@ Example cycle-piece search under reverse pickup order:
 
 ```powershell
 .\build\Release\bmn_mtc_demo.exe --max-module-depth 3 --max-module-cards 12 --cycle-search-depth 128 --cycle-beam-width 512 --cycle-branch-factor 24 --cycle-top-k 10 --cycle-swing-limit 26 --pickup-order reverse --no-eigen
+```
+
+Example targeted exact pass for the `8/8` reservoir tier:
+
+```powershell
+.\build\Release\bmn_mtc_demo.exe --max-module-depth 3 --max-module-cards 12 --cycle-search-depth 128 --cycle-beam-width 512 --cycle-branch-factor 24 --cycle-top-k 10 --cycle-swing-limit 26 --exact-top-k 4 --exact-target-piece-cards 8 --exact-max-piece-cards 8 --exact-state-cap 1000000 --no-eigen
 ```
 
 Example pickup-order regression demo:

@@ -13,6 +13,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace {
@@ -93,12 +94,16 @@ struct Options {
     int cycleBranchFactor = 16;
     int cycleTopK = 10;
     int cycleSwingLimit = 26;
+    int exactTopK = 10;
+    int exactTargetPieceCards = 0;
+    int exactMaxPieceCards = 8;
     int scanBatchSize = 1 << 16;
     int scanTopK = 50;
     int scanTrajectoryCap = 64;
     int scanModuleRetries = 8;
     unsigned long long combinationScanCount = 0;
     unsigned long long combinationSeed = 0x9e3779b97f4a7c15ULL;
+    unsigned long long exactStateCap = 1000000ULL;
     PickupOrder pickupOrder = kPickupPlayOrder;
     bool runPickupRegressionDemo = false;
     bool printModules = false;
@@ -205,20 +210,99 @@ struct ForwardValidationResult {
     std::string summary;
 };
 
+struct ExactReservoirSearchResult {
+    bool attempted = false;
+    bool skippedBySize = false;
+    bool skippedByEstimate = false;
+    int maxPlayerCards = 0;
+    unsigned long long estimatedStates = 0;
+    unsigned long long testedStates = 0;
+    unsigned long long repeatedStates = 0;
+    unsigned long long finiteStates = 0;
+    unsigned long long unresolvedStates = 0;
+    ForwardValidationResult exampleRepeatedValidation;
+    std::vector<std::uint8_t> exampleRepeatedDecks[2];
+};
+
+struct ExactReservoirBatchEntry {
+    int candidateIndex = -1;
+    CycleInventoryProfile inventory;
+    ExactReservoirSearchResult result;
+};
+
+struct ExactReservoirBatchSummary {
+    unsigned long long uniqueReservoirsTested = 0;
+    unsigned long long cachedReservoirHits = 0;
+    unsigned long long testedStates = 0;
+    unsigned long long repeatedStates = 0;
+    unsigned long long finiteStates = 0;
+    unsigned long long unresolvedStates = 0;
+    int skippedBySizeCount = 0;
+    int skippedByEstimateCount = 0;
+    int bestRepeatedCandidateIndex = -1;
+    std::vector<ExactReservoirBatchEntry> entries;
+};
+
+struct CachedCycleEvaluation {
+    SynthesizedDeckSketch sketch;
+    ForwardValidationResult validation;
+};
+
+struct PartialCycleSignature {
+    int lastModuleIndex = -1;
+    std::int32_t netSwing = 0;
+    std::uint8_t nextLeader = 0;
+    std::array<int, kRankCount> rankCounts{};
+    std::array<int, 2> playerTotals{};
+
+    bool operator==(const PartialCycleSignature& other) const {
+        return lastModuleIndex == other.lastModuleIndex && netSwing == other.netSwing &&
+               nextLeader == other.nextLeader && rankCounts == other.rankCounts &&
+               playerTotals == other.playerTotals;
+    }
+};
+
+struct PartialCycleSignatureHasher {
+    std::size_t operator()(const PartialCycleSignature& signature) const {
+        std::size_t hash = 0x9e3779b97f4a7c15ULL;
+        auto combine = [&](const std::size_t value) {
+            hash ^= value + 0x9e3779b97f4a7c15ULL + (hash << 6U) + (hash >> 2U);
+        };
+
+        combine(std::hash<int>{}(signature.lastModuleIndex));
+        combine(std::hash<int>{}(signature.netSwing));
+        combine(std::hash<int>{}(signature.nextLeader));
+        for (int rank = 0; rank < kRankCount; ++rank) {
+            combine(std::hash<int>{}(signature.rankCounts[rank]));
+        }
+        combine(std::hash<int>{}(signature.playerTotals[0]));
+        combine(std::hash<int>{}(signature.playerTotals[1]));
+        return hash;
+    }
+};
+
 struct CycleSearchSummary {
     double elapsedSeconds = 0.0;
     int searchedDepth = 0;
     int beamWidth = 0;
     int branchFactor = 0;
+    int exactTopK = 0;
+    int exactTargetPieceCards = 0;
+    int exactMaxPieceCards = 0;
     PickupOrder pickupOrder = kPickupPlayOrder;
     unsigned long long closedCandidates = 0;
     unsigned long long inventoryValidCycles = 0;
+    unsigned long long duplicatePrimitiveCyclesSkipped = 0;
+    unsigned long long frontierCandidatesCollapsed = 0;
     unsigned long long forwardValidatedCycles = 0;
+    unsigned long long exactStateCap = 0;
+    unsigned long long exactTargetMatches = 0;
     bool hasForwardValidatedCycle = false;
     CycleCandidate bestForwardValidatedCycle;
     SynthesizedDeckSketch bestForwardValidatedSketch;
     ForwardValidationResult bestForwardValidation;
     std::vector<CycleCandidate> topCycles;
+    std::vector<CycleCandidate> exactTargetCycles;
 };
 
 struct DeviceContext {
@@ -1350,6 +1434,31 @@ int cycle_player_overflow(const CycleCandidate& candidate) {
     return std::max(0, candidate.playerTotals[0] - 26) + std::max(0, candidate.playerTotals[1] - 26);
 }
 
+std::string cycle_candidate_key(const CycleCandidate& candidate) {
+    std::string key;
+    key.reserve(candidate.moduleIndices.size() * 12 + 4);
+    key.push_back(static_cast<char>('0' + candidate.startLeader));
+    key.push_back('|');
+    for (const std::uint32_t moduleIndex : candidate.moduleIndices) {
+        key.append(std::to_string(moduleIndex));
+        key.push_back(',');
+    }
+    return key;
+}
+
+PartialCycleSignature partial_cycle_signature(const CycleCandidate& candidate) {
+    PartialCycleSignature signature{};
+    signature.lastModuleIndex = candidate.moduleIndices.empty() ? -1 : static_cast<int>(candidate.moduleIndices.back());
+    signature.netSwing = candidate.netSwing;
+    signature.nextLeader = candidate.nextLeader;
+    for (int rank = 0; rank < kRankCount; ++rank) {
+        signature.rankCounts[rank] = candidate.rankCounts[rank];
+    }
+    signature.playerTotals[0] = candidate.playerTotals[0];
+    signature.playerTotals[1] = candidate.playerTotals[1];
+    return signature;
+}
+
 std::vector<std::uint8_t> cycle_leader_prefix(const std::vector<std::uint32_t>& moduleIndices,
                                               const std::uint8_t startLeader,
                                               const std::vector<RelativeModule>& modules) {
@@ -1770,22 +1879,17 @@ std::string forward_state_key(const std::deque<std::uint8_t> decks[2], const std
     return key;
 }
 
-ForwardValidationResult validate_forward_solution(const CycleCandidate& candidate,
-                                                  const SynthesizedDeckSketch& sketch,
-                                                  const PickupOrder pickupOrder) {
+ForwardValidationResult validate_forward_decks(const std::vector<std::uint8_t> initialDecks[2],
+                                               const std::uint8_t startLeader,
+                                               const PickupOrder pickupOrder) {
     ForwardValidationResult result{};
-    if (!sketch.valid) {
-        result.summary = "No concrete deck was available for forward validation.";
-        return result;
-    }
-
     std::deque<std::uint8_t> decks[2] = {
-        std::deque<std::uint8_t>(sketch.decks[0].begin(), sketch.decks[0].end()),
-        std::deque<std::uint8_t>(sketch.decks[1].begin(), sketch.decks[1].end()),
+        std::deque<std::uint8_t>(initialDecks[0].begin(), initialDecks[0].end()),
+        std::deque<std::uint8_t>(initialDecks[1].begin(), initialDecks[1].end()),
     };
     std::vector<std::uint8_t> pile;
     pile.reserve(52);
-    std::uint8_t currentPlayer = candidate.startLeader;
+    std::uint8_t currentPlayer = startLeader;
     std::int8_t attacker = -1;
     std::uint8_t coverRemaining = 0;
 
@@ -1852,6 +1956,210 @@ ForwardValidationResult validate_forward_solution(const CycleCandidate& candidat
 
     result.summary = "Forward validation stopped at the safety cap before reaching an ending or a repeated full state.";
     return result;
+}
+
+ForwardValidationResult validate_forward_solution(const CycleCandidate& candidate,
+                                                  const SynthesizedDeckSketch& sketch,
+                                                  const PickupOrder pickupOrder) {
+    if (!sketch.valid) {
+        ForwardValidationResult result{};
+        result.summary = "No concrete deck was available for forward validation.";
+        return result;
+    }
+    return validate_forward_decks(sketch.decks, candidate.startLeader, pickupOrder);
+}
+
+unsigned long long choose_u64(const int n, const int k) {
+    if (k < 0 || k > n) {
+        return 0;
+    }
+    const int reducedK = std::min(k, n - k);
+    unsigned long long result = 1;
+    for (int index = 1; index <= reducedK; ++index) {
+        result = (result * static_cast<unsigned long long>(n - reducedK + index)) /
+                 static_cast<unsigned long long>(index);
+    }
+    return result;
+}
+
+unsigned long long multiset_ordering_count(const int* counts, const int totalCards) {
+    unsigned long long arrangements = 1;
+    int remaining = totalCards;
+    for (int rank = 0; rank < kRankCount; ++rank) {
+        arrangements *= choose_u64(remaining, counts[rank]);
+        remaining -= counts[rank];
+    }
+    return arrangements;
+}
+
+bool enumerate_rank_multiset_decks_recursive(int remainingCounts[kRankCount], const int totalCards,
+                                             std::vector<std::uint8_t>* current,
+                                             std::vector<std::vector<std::uint8_t>>* outDecks,
+                                             const std::size_t cap) {
+    if (current->size() == static_cast<std::size_t>(totalCards)) {
+        outDecks->push_back(*current);
+        return outDecks->size() < cap;
+    }
+    for (int rank = 0; rank < kRankCount; ++rank) {
+        if (remainingCounts[rank] == 0) {
+            continue;
+        }
+        --remainingCounts[rank];
+        current->push_back(static_cast<std::uint8_t>(rank));
+        const bool shouldContinue =
+            enumerate_rank_multiset_decks_recursive(remainingCounts, totalCards, current, outDecks, cap);
+        current->pop_back();
+        ++remainingCounts[rank];
+        if (!shouldContinue) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::vector<std::vector<std::uint8_t>> enumerate_rank_multiset_decks(const int* counts, const int totalCards,
+                                                                     const std::size_t cap) {
+    int workingCounts[kRankCount] = {0, 0, 0, 0, 0};
+    for (int rank = 0; rank < kRankCount; ++rank) {
+        workingCounts[rank] = counts[rank];
+    }
+    std::vector<std::vector<std::uint8_t>> decks;
+    std::vector<std::uint8_t> current;
+    current.reserve(totalCards);
+    decks.reserve(static_cast<std::size_t>(std::min<unsigned long long>(cap, multiset_ordering_count(counts, totalCards))));
+    enumerate_rank_multiset_decks_recursive(workingCounts, totalCards, &current, &decks, cap);
+    return decks;
+}
+
+std::string exact_reservoir_key(const CycleInventoryProfile& inventory, const std::uint8_t startLeader,
+                                const PickupOrder pickupOrder) {
+    std::string key;
+    key.reserve(64);
+    key.push_back(static_cast<char>('0' + startLeader));
+    key.push_back('|');
+    key.push_back(static_cast<char>('0' + pickupOrder));
+    key.push_back('|');
+    for (int player = 0; player < 2; ++player) {
+        key.append(std::to_string(inventory.playerTotals[player]));
+        key.push_back(':');
+        for (int rank = 0; rank < kRankCount; ++rank) {
+            key.append(std::to_string(inventory.playerRankCounts[player][rank]));
+            key.push_back(',');
+        }
+        key.push_back('|');
+    }
+    return key;
+}
+
+bool inventory_matches_target_piece_cards(const CycleInventoryProfile& inventory, const int targetPieceCards) {
+    return inventory.valid && targetPieceCards > 0 && inventory.playerTotals[0] == targetPieceCards &&
+           inventory.playerTotals[1] == targetPieceCards;
+}
+
+ExactReservoirSearchResult exact_search_small_reservoir_inventory(const CycleInventoryProfile& inventory,
+                                                                  const std::uint8_t startLeader,
+                                                                  const PickupOrder pickupOrder,
+                                                                  const int maxExactReservoirPlayerCards,
+                                                                  const unsigned long long maxExactReservoirStates) {
+    ExactReservoirSearchResult result{};
+    result.maxPlayerCards = maxExactReservoirPlayerCards;
+    if (!inventory.valid) {
+        return result;
+    }
+    if (inventory.playerTotals[0] > maxExactReservoirPlayerCards ||
+        inventory.playerTotals[1] > maxExactReservoirPlayerCards) {
+        result.attempted = true;
+        result.skippedBySize = true;
+        return result;
+    }
+
+    const unsigned long long p1Orderings = multiset_ordering_count(inventory.playerRankCounts[0], inventory.playerTotals[0]);
+    const unsigned long long p2Orderings = multiset_ordering_count(inventory.playerRankCounts[1], inventory.playerTotals[1]);
+    result.estimatedStates = p1Orderings * p2Orderings;
+    result.attempted = true;
+    if (result.estimatedStates > maxExactReservoirStates) {
+        result.skippedByEstimate = true;
+        return result;
+    }
+
+    const std::vector<std::vector<std::uint8_t>> p1Decks =
+        enumerate_rank_multiset_decks(inventory.playerRankCounts[0], inventory.playerTotals[0],
+                                      static_cast<std::size_t>(p1Orderings));
+    const std::vector<std::vector<std::uint8_t>> p2Decks =
+        enumerate_rank_multiset_decks(inventory.playerRankCounts[1], inventory.playerTotals[1],
+                                      static_cast<std::size_t>(p2Orderings));
+    for (const std::vector<std::uint8_t>& p1Deck : p1Decks) {
+        for (const std::vector<std::uint8_t>& p2Deck : p2Decks) {
+            std::vector<std::uint8_t> decks[2] = {p1Deck, p2Deck};
+            const ForwardValidationResult validation =
+                validate_forward_decks(decks, startLeader, pickupOrder);
+            ++result.testedStates;
+            if (validation.repeated) {
+                ++result.repeatedStates;
+                if (!result.exampleRepeatedValidation.valid) {
+                    result.exampleRepeatedValidation = validation;
+                    result.exampleRepeatedDecks[0] = p1Deck;
+                    result.exampleRepeatedDecks[1] = p2Deck;
+                }
+            } else if (validation.ended) {
+                ++result.finiteStates;
+            } else {
+                ++result.unresolvedStates;
+            }
+        }
+    }
+    return result;
+}
+
+ExactReservoirSearchResult exact_search_small_reservoir(const CycleCandidate& candidate,
+                                                        const std::vector<RelativeModule>& modules,
+                                                        const PickupOrder pickupOrder,
+                                                        const int maxExactReservoirPlayerCards,
+                                                        const unsigned long long maxExactReservoirStates) {
+    const CycleInventoryProfile inventory = analyze_cycle_inventory(candidate, modules);
+    return exact_search_small_reservoir_inventory(inventory, candidate.startLeader, pickupOrder,
+                                                  maxExactReservoirPlayerCards, maxExactReservoirStates);
+}
+
+ExactReservoirBatchSummary evaluate_exact_small_reservoir_batch(const std::vector<CycleCandidate>& candidates,
+                                                                const std::vector<RelativeModule>& modules,
+                                                                const PickupOrder pickupOrder, const int maxCandidates,
+                                                                const int maxExactReservoirPlayerCards,
+                                                                const unsigned long long maxExactReservoirStates) {
+    ExactReservoirBatchSummary summary{};
+    std::unordered_map<std::string, ExactReservoirSearchResult> cache;
+    const int limit = std::min<int>(static_cast<int>(candidates.size()), std::max(0, maxCandidates));
+    summary.entries.reserve(limit);
+    for (int index = 0; index < limit; ++index) {
+        const CycleInventoryProfile inventory = analyze_cycle_inventory(candidates[index], modules);
+        const std::string key = exact_reservoir_key(inventory, candidates[index].startLeader, pickupOrder);
+        ExactReservoirSearchResult result{};
+        const auto it = cache.find(key);
+        if (it != cache.end()) {
+            result = it->second;
+            ++summary.cachedReservoirHits;
+        } else {
+            result = exact_search_small_reservoir_inventory(inventory, candidates[index].startLeader, pickupOrder,
+                                                            maxExactReservoirPlayerCards, maxExactReservoirStates);
+            cache.emplace(key, result);
+            ++summary.uniqueReservoirsTested;
+        }
+        summary.entries.push_back({index, inventory, result});
+        if (result.skippedBySize) {
+            ++summary.skippedBySizeCount;
+        } else if (result.skippedByEstimate) {
+            ++summary.skippedByEstimateCount;
+        } else {
+            summary.testedStates += result.testedStates;
+            summary.repeatedStates += result.repeatedStates;
+            summary.finiteStates += result.finiteStates;
+            summary.unresolvedStates += result.unresolvedStates;
+        }
+        if (summary.bestRepeatedCandidateIndex < 0 && result.repeatedStates > 0) {
+            summary.bestRepeatedCandidateIndex = index;
+        }
+    }
+    return summary;
 }
 
 double cycle_candidate_score(const CycleCandidate& candidate) {
@@ -1953,11 +2261,18 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
     summary.searchedDepth = options.cycleSearchDepth;
     summary.beamWidth = options.cycleBeamWidth;
     summary.branchFactor = std::max(1, std::min(options.cycleBranchFactor, static_cast<int>(modules.size())));
+    summary.exactTopK = options.exactTopK;
+    summary.exactTargetPieceCards = options.exactTargetPieceCards;
+    summary.exactMaxPieceCards = options.exactMaxPieceCards;
+    summary.exactStateCap = options.exactStateCap;
     summary.pickupOrder = options.pickupOrder;
     summary.topCycles.reserve(options.cycleTopK);
+    summary.exactTargetCycles.reserve(options.exactTopK);
 
     const auto startedAt = std::chrono::steady_clock::now();
     const std::vector<std::vector<int>> neighbors = build_module_neighbor_table(modules, summary.branchFactor);
+    std::unordered_set<std::string> seenPrimitiveCycleKeys;
+    std::unordered_map<std::string, CachedCycleEvaluation> cycleEvaluationCache;
 
     std::vector<CycleCandidate> frontier;
     frontier.reserve(modules.size());
@@ -1998,30 +2313,63 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
                 if (is_closed_cycle_candidate(next)) {
                     ++summary.closedCandidates;
                     const CycleCandidate normalized = normalize_closed_cycle_candidate(next, modules);
+                    const std::string cycleKey = cycle_candidate_key(normalized);
+                    const auto [seenIt, inserted] = seenPrimitiveCycleKeys.emplace(cycleKey);
+                    if (!inserted) {
+                        ++summary.duplicatePrimitiveCyclesSkipped;
+                        continue;
+                    }
                     const CycleInventoryProfile inventory = analyze_cycle_inventory(normalized, modules);
                     if (inventory.valid) {
                         ++summary.inventoryValidCycles;
                         consider_top_cycle(summary.topCycles, normalized, options.cycleTopK);
-                        const SynthesizedDeckSketch sketch =
-                            synthesize_cycle_deck_sketch(normalized, modules, options.pickupOrder);
-                        if (sketch.valid) {
-                            const ForwardValidationResult validation =
-                                validate_forward_solution(normalized, sketch, options.pickupOrder);
-                            if (validation.valid) {
-                                ++summary.forwardValidatedCycles;
-                                if (!summary.hasForwardValidatedCycle ||
-                                    better_cycle_candidate(normalized, summary.bestForwardValidatedCycle)) {
-                                    summary.hasForwardValidatedCycle = true;
-                                    summary.bestForwardValidatedCycle = normalized;
-                                    summary.bestForwardValidatedSketch = sketch;
-                                    summary.bestForwardValidation = validation;
-                                }
+                        if (inventory_matches_target_piece_cards(inventory, options.exactTargetPieceCards)) {
+                            ++summary.exactTargetMatches;
+                            consider_top_cycle(summary.exactTargetCycles, normalized, options.exactTopK);
+                        }
+                        CachedCycleEvaluation evaluation{};
+                        const auto cacheIt = cycleEvaluationCache.find(cycleKey);
+                        if (cacheIt != cycleEvaluationCache.end()) {
+                            evaluation = cacheIt->second;
+                        } else {
+                            evaluation.sketch = synthesize_cycle_deck_sketch(normalized, modules, options.pickupOrder);
+                            if (evaluation.sketch.valid) {
+                                evaluation.validation =
+                                    validate_forward_solution(normalized, evaluation.sketch, options.pickupOrder);
+                            }
+                            cycleEvaluationCache.emplace(cycleKey, evaluation);
+                        }
+                        if (evaluation.validation.valid) {
+                            ++summary.forwardValidatedCycles;
+                            if (!summary.hasForwardValidatedCycle ||
+                                better_cycle_candidate(normalized, summary.bestForwardValidatedCycle)) {
+                                summary.hasForwardValidatedCycle = true;
+                                summary.bestForwardValidatedCycle = normalized;
+                                summary.bestForwardValidatedSketch = evaluation.sketch;
+                                summary.bestForwardValidation = evaluation.validation;
                             }
                         }
                     }
                 }
                 nextFrontier.push_back(std::move(next));
             }
+        }
+        std::unordered_map<PartialCycleSignature, CycleCandidate, PartialCycleSignatureHasher> compressedFrontier;
+        compressedFrontier.reserve(nextFrontier.size());
+        for (CycleCandidate& candidate : nextFrontier) {
+            const PartialCycleSignature signature = partial_cycle_signature(candidate);
+            const auto [it, inserted] = compressedFrontier.emplace(signature, candidate);
+            if (!inserted) {
+                if (better_cycle_candidate(candidate, it->second)) {
+                    it->second = std::move(candidate);
+                }
+                ++summary.frontierCandidatesCollapsed;
+            }
+        }
+        nextFrontier.clear();
+        nextFrontier.reserve(compressedFrontier.size());
+        for (auto& [signature, candidate] : compressedFrontier) {
+            nextFrontier.push_back(std::move(candidate));
         }
         std::sort(nextFrontier.begin(), nextFrontier.end(), [](const CycleCandidate& lhs, const CycleCandidate& rhs) {
             return better_cycle_candidate(lhs, rhs);
@@ -2108,6 +2456,12 @@ Options parse_options(const int argc, char** argv) {
             require_value(&options.cycleBranchFactor);
         } else if (arg == "--cycle-top-k") {
             require_value(&options.cycleTopK);
+        } else if (arg == "--exact-top-k") {
+            require_value(&options.exactTopK);
+        } else if (arg == "--exact-target-piece-cards") {
+            require_value(&options.exactTargetPieceCards);
+        } else if (arg == "--exact-max-piece-cards") {
+            require_value(&options.exactMaxPieceCards);
         } else if (arg == "--cycle-swing-limit") {
             require_value(&options.cycleSwingLimit);
         } else if (arg == "--child-limit") {
@@ -2128,6 +2482,8 @@ Options parse_options(const int argc, char** argv) {
             require_value(&options.scanModuleRetries);
         } else if (arg == "--scan-seed") {
             require_u64_value(&options.combinationSeed);
+        } else if (arg == "--exact-state-cap") {
+            require_u64_value(&options.exactStateCap);
         } else if (arg == "--pickup-order") {
             require_pickup_order(&options.pickupOrder);
         } else if (arg == "--pickup-regression-demo") {
@@ -2145,7 +2501,11 @@ Options parse_options(const int argc, char** argv) {
     options.cycleBeamWidth = std::max(1, options.cycleBeamWidth);
     options.cycleBranchFactor = std::max(1, options.cycleBranchFactor);
     options.cycleTopK = std::max(1, options.cycleTopK);
+    options.exactTopK = std::max(1, options.exactTopK);
+    options.exactTargetPieceCards = std::max(0, options.exactTargetPieceCards);
+    options.exactMaxPieceCards = std::max(1, options.exactMaxPieceCards);
     options.cycleSwingLimit = std::max(0, options.cycleSwingLimit);
+    options.exactStateCap = std::max(1ULL, options.exactStateCap);
     options.scanTopK = std::max(1, options.scanTopK);
     options.scanBatchSize = std::max(1, options.scanBatchSize);
     options.scanModuleRetries = std::max(1, options.scanModuleRetries);
@@ -2320,7 +2680,8 @@ void print_plain_language_scan_summary(const ScanSummary& summary) {
     std::cout << "  This scan is a short-range diagnostic tool. It cannot reach very long games once all 16 face cards have been materialized in the current reverse-prefix model." << std::endl;
 }
 
-void print_plain_language_cycle_summary(const CycleSearchSummary& summary, const std::vector<RelativeModule>& modules) {
+void print_plain_language_cycle_summary(const CycleSearchSummary& summary, const std::vector<RelativeModule>& modules,
+                                        const ExactReservoirBatchSummary* exactReservoirBatch) {
     std::cout << "Plain-English Summary:" << std::endl;
     std::cout << "  We searched for small repeating trick patterns that can be looped again and again instead of walking backward from a fixed ending." << std::endl;
     std::cout << "  Exact replay assumed pickup-order=" << pickup_order_name(summary.pickupOrder) << "." << std::endl;
@@ -2329,11 +2690,30 @@ void print_plain_language_cycle_summary(const CycleSearchSummary& summary, const
         const unsigned long long repeatsFor10k =
             (10000ULL + static_cast<unsigned long long>(best.moduleIndices.size()) - 1ULL) /
             static_cast<unsigned long long>(best.moduleIndices.size());
-        std::cout << "  The strongest retained repeating pattern is " << best.moduleIndices.size()
-                  << " tricks long, and repeating it about " << repeatsFor10k << " times reaches at least 10,000 tricks." << std::endl;
+        const bool retainedTopSetProvenFinite =
+            exactReservoirBatch != nullptr && exactReservoirBatch->testedStates > 0 && exactReservoirBatch->repeatedStates == 0 &&
+            exactReservoirBatch->unresolvedStates == 0 && exactReservoirBatch->skippedBySizeCount == 0 &&
+            exactReservoirBatch->skippedByEstimateCount == 0;
+        if (retainedTopSetProvenFinite) {
+            std::cout << "  The strongest retained heuristic microcycle is " << best.moduleIndices.size()
+                      << " tricks long, but exact checking shows the retained top candidates do not realize it as a repeated full-deck state." << std::endl;
+        } else {
+            std::cout << "  The strongest retained repeating pattern is " << best.moduleIndices.size()
+                      << " tricks long, and repeating it about " << repeatsFor10k
+                      << " times reaches at least 10,000 tricks." << std::endl;
+        }
         const CycleInventoryProfile inventory = analyze_cycle_inventory(best, modules);
         std::cout << "  One period of that pattern fits inside a legal 52-card deck footprint of "
                   << inventory.playerTotals[0] << "/" << inventory.playerTotals[1] << " cards for P1/P2." << std::endl;
+        if (exactReservoirBatch != nullptr && exactReservoirBatch->testedStates > 0) {
+            if (exactReservoirBatch->repeatedStates == 0 && exactReservoirBatch->unresolvedStates == 0 &&
+                exactReservoirBatch->skippedBySizeCount == 0 && exactReservoirBatch->skippedByEstimateCount == 0) {
+                std::cout << "  We exhaustively checked " << exactReservoirBatch->testedStates
+                          << " exact deck states across the retained top candidates, and every one of them ended finitely." << std::endl;
+            } else if (exactReservoirBatch->repeatedStates == 0) {
+                std::cout << "  Among the retained top candidates that fit the current exact-state budget, none produced a repeated full-deck state." << std::endl;
+            }
+        }
         if (summary.hasForwardValidatedCycle) {
             const CycleCandidate& concrete = summary.bestForwardValidatedCycle;
             if (better_cycle_candidate(best, concrete) && best.moduleIndices != concrete.moduleIndices) {
@@ -2376,8 +2756,84 @@ void print_forward_validation_summary(const ForwardValidationResult& validation)
     std::cout << "    detail: " << validation.summary << std::endl;
 }
 
+void print_exact_reservoir_search_summary(const ExactReservoirSearchResult& result) {
+    std::cout << "  Exact reservoir search:" << std::endl;
+    if (!result.attempted) {
+        std::cout << "    status: not attempted" << std::endl;
+        return;
+    }
+    if (result.skippedBySize) {
+        std::cout << "    status: skipped" << std::endl;
+        std::cout << "    detail: reservoir is larger than the current exact-search budget of "
+                  << result.maxPlayerCards << '/' << result.maxPlayerCards << " piece cards" << std::endl;
+        return;
+    }
+    if (result.skippedByEstimate) {
+        std::cout << "    status: skipped" << std::endl;
+        std::cout << "    detail: estimated exact state count " << result.estimatedStates
+                  << " exceeds the current exhaustive search cap" << std::endl;
+        return;
+    }
+    std::cout << "    estimated exact states: " << result.estimatedStates << std::endl;
+    std::cout << "    tested exact states: " << result.testedStates << std::endl;
+    std::cout << "    repeated full-state cycles: " << result.repeatedStates << std::endl;
+    std::cout << "    finite terminal games: " << result.finiteStates << std::endl;
+    std::cout << "    unresolved within cap: " << result.unresolvedStates << std::endl;
+    if (result.exampleRepeatedValidation.valid) {
+        std::cout << "    example repeating P1 deck: " << ranks_to_string(result.exampleRepeatedDecks[0]) << std::endl;
+        std::cout << "    example repeating P2 deck: " << ranks_to_string(result.exampleRepeatedDecks[1]) << std::endl;
+        std::cout << "    example detail: " << result.exampleRepeatedValidation.summary << std::endl;
+    }
+}
+
+void print_exact_reservoir_batch_summary(const ExactReservoirBatchSummary& summary, const char* title) {
+    std::cout << "  " << title << std::endl;
+    std::cout << "    unique reservoirs tested: " << summary.uniqueReservoirsTested << std::endl;
+    std::cout << "    cached reservoir hits: " << summary.cachedReservoirHits << std::endl;
+    if (summary.testedStates > 0) {
+        std::cout << "    aggregate exact states tested: " << summary.testedStates << std::endl;
+        std::cout << "    aggregate repeated=" << summary.repeatedStates << " finite=" << summary.finiteStates
+                  << " unresolved=" << summary.unresolvedStates << std::endl;
+        if (summary.repeatedStates == 0 && summary.unresolvedStates == 0 && summary.skippedBySizeCount == 0 &&
+            summary.skippedByEstimateCount == 0) {
+            std::cout << "    aggregate verdict: every exact state tested here was finite" << std::endl;
+        }
+    }
+    for (const ExactReservoirBatchEntry& entry : summary.entries) {
+        std::cout << "    candidate #" << (entry.candidateIndex + 1) << " piece-cards=" << entry.inventory.playerTotals[0]
+                  << '/' << entry.inventory.playerTotals[1] << " ranks{" << counts_to_string_int(entry.inventory.rankCounts)
+                  << "}";
+        if (!entry.result.attempted) {
+            std::cout << " status=not-attempted" << std::endl;
+            continue;
+        }
+        if (entry.result.skippedBySize) {
+            std::cout << " status=skipped(size)" << std::endl;
+            continue;
+        }
+        if (entry.result.skippedByEstimate) {
+            std::cout << " status=skipped(estimate=" << entry.result.estimatedStates << ")" << std::endl;
+            continue;
+        }
+        std::cout << " exact-states=" << entry.result.testedStates << " repeated=" << entry.result.repeatedStates
+                  << " finite=" << entry.result.finiteStates << " unresolved=" << entry.result.unresolvedStates
+                  << std::endl;
+    }
+    if (summary.bestRepeatedCandidateIndex >= 0) {
+        std::cout << "    best exact repeating candidate: #" << (summary.bestRepeatedCandidateIndex + 1) << std::endl;
+    } else if (summary.testedStates > 0 && summary.repeatedStates == 0) {
+        std::cout << "    exact repeating candidates in this set: none" << std::endl;
+    }
+}
+
 void print_cycle_search_summary(const CycleSearchSummary& summary, const std::vector<RelativeModule>& modules) {
-    print_plain_language_cycle_summary(summary, modules);
+    ExactReservoirBatchSummary exactReservoirBatch{};
+    if (!summary.topCycles.empty()) {
+        exactReservoirBatch = evaluate_exact_small_reservoir_batch(summary.topCycles, modules, summary.pickupOrder,
+                                                                   summary.exactTopK, summary.exactMaxPieceCards,
+                                                                   summary.exactStateCap);
+    }
+    print_plain_language_cycle_summary(summary, modules, summary.topCycles.empty() ? nullptr : &exactReservoirBatch);
     std::cout << "Cycle-piece search:" << std::endl;
     std::cout << "  searched depth=" << summary.searchedDepth << " beam-width=" << summary.beamWidth
               << " branch-factor=" << summary.branchFactor << std::endl;
@@ -2385,7 +2841,9 @@ void print_cycle_search_summary(const CycleSearchSummary& summary, const std::ve
     std::cout << std::fixed << std::setprecision(3) << "  elapsed=" << summary.elapsedSeconds << " s"
               << std::endl;
     std::cout << "  closed candidates seen=" << summary.closedCandidates
-              << ", inventory-valid primitive cycles=" << summary.inventoryValidCycles
+              << ", unique inventory-valid primitive cycles=" << summary.inventoryValidCycles
+              << ", duplicate primitive closures skipped=" << summary.duplicatePrimitiveCyclesSkipped
+              << ", frontier candidates collapsed=" << summary.frontierCandidatesCollapsed
               << ", forward-valid exact cycles=" << summary.forwardValidatedCycles << std::endl;
     if (summary.topCycles.empty()) {
         std::cout << "  no closed module cycles found under the current beam limits" << std::endl;
@@ -2414,6 +2872,9 @@ void print_cycle_search_summary(const CycleSearchSummary& summary, const std::ve
     const ForwardValidationResult validation =
         summary.hasForwardValidatedCycle ? summary.bestForwardValidation
                                         : validate_forward_solution(explainedCandidate, sketch, summary.pickupOrder);
+    const ExactReservoirSearchResult exactReservoirResult =
+        exact_search_small_reservoir(explainedCandidate, modules, summary.pickupOrder, summary.exactMaxPieceCards,
+                                     summary.exactStateCap);
     std::cout << "  Top solution explained:" << std::endl;
     if (summary.hasForwardValidatedCycle) {
         std::cout << "    using the strongest exact forward-validatable cycle found in this run" << std::endl;
@@ -2423,6 +2884,28 @@ void print_cycle_search_summary(const CycleSearchSummary& summary, const std::ve
     std::cout << "    candidate trick-period: " << explainedCandidate.moduleIndices.size() << std::endl;
     std::cout << "    projected long-run size: at least 10000 tricks by repetition" << std::endl;
     print_forward_validation_summary(validation);
+    print_exact_reservoir_search_summary(exactReservoirResult);
+    print_exact_reservoir_batch_summary(exactReservoirBatch, "Exact reservoir check across retained top candidates:");
+    if (summary.exactTargetPieceCards > 0) {
+        std::cout << "  Targeted exact reservoir tier:" << std::endl;
+        std::cout << "    requested piece-cards=" << summary.exactTargetPieceCards << '/'
+                  << summary.exactTargetPieceCards << std::endl;
+        std::cout << "    exact search budget: up to " << summary.exactMaxPieceCards << '/'
+                  << summary.exactMaxPieceCards << " piece cards, state-cap=" << summary.exactStateCap
+                  << std::endl;
+        std::cout << "    matching inventory-valid primitive cycles seen: " << summary.exactTargetMatches
+                  << std::endl;
+        std::cout << "    retained targeted candidates: " << summary.exactTargetCycles.size() << std::endl;
+        if (summary.exactTargetCycles.empty()) {
+            std::cout << "    exact status: no matching candidates retained for this tier" << std::endl;
+        } else {
+            const ExactReservoirBatchSummary exactTargetBatch =
+                evaluate_exact_small_reservoir_batch(summary.exactTargetCycles, modules, summary.pickupOrder,
+                                                     summary.exactTopK, summary.exactMaxPieceCards,
+                                                     summary.exactStateCap);
+            print_exact_reservoir_batch_summary(exactTargetBatch, "Targeted exact reservoir results:");
+        }
+    }
     if (sketch.valid && sketch.exactPeriodMultiplier > 1) {
         std::cout << "    exact full-deck loop period: "
                   << (explainedCandidate.moduleIndices.size() * sketch.exactPeriodMultiplier) << " tricks"
