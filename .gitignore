@@ -61,3 +61,4 @@ cuda_profile_*
 /cycle-search-results*.txt
 /dfs-results-*.txt
 /pickup-order-regression-demo.txt
+/automation-runs/

@@ -105,6 +105,7 @@ struct Options {
     unsigned long long combinationSeed = 0x9e3779b97f4a7c15ULL;
     unsigned long long exactStateCap = 1000000ULL;
     PickupOrder pickupOrder = kPickupPlayOrder;
+    bool exactTargetFullBalancedDeck = false;
     bool runPickupRegressionDemo = false;
     bool printModules = false;
     bool runEigenDemo = true;
@@ -195,6 +196,76 @@ struct SynthesizedDeckSketch {
     int exactPeriodMultiplier = 0;
     bool exactCycle = false;
     bool valid = false;
+};
+
+enum FullDeckSketchFailureReason : std::uint8_t {
+    kSketchNotAttempted = 0,
+    kSketchInventoryInvalid = 1,
+    kSketchTokenDeckUnderflow = 2,
+    kSketchTokenRankConflict = 3,
+    kSketchLeaderMismatch = 4,
+    kSketchRootRankConflict = 5,
+    kSketchRankCountOverflow = 6,
+    kSketchRootAssignmentFailed = 7,
+    kSketchMaterializationFailed = 8,
+    kSketchExactReplayMismatch = 9,
+};
+
+struct FullDeckClosureConflict {
+    int slotToken = -1;
+    int mappedToken = -1;
+    int leftRootSize = 0;
+    int rightRootSize = 0;
+    int leftExemplarToken = -1;
+    int rightExemplarToken = -1;
+    int leftExemplarRank = -1;
+    int rightExemplarRank = -1;
+    int leftRepeatIndex = -1;
+    int leftModuleIndex = -1;
+    int leftCardIndex = -1;
+    int rightRepeatIndex = -1;
+    int rightModuleIndex = -1;
+    int rightCardIndex = -1;
+};
+
+struct FullDeckSketchDiagnostic {
+    FullDeckSketchFailureReason reason = kSketchNotAttempted;
+    int periodMultiplier = 0;
+    int repeatIndex = -1;
+    int moduleIndex = -1;
+    int cardIndex = -1;
+    int rootSize = 0;
+    int largestUnassignedRoot = 0;
+    int unassignedRootCount = 0;
+    int endingLeader = -1;
+    int endingDeckSizes[2] = {0, 0};
+    int exemplarToken = -1;
+    int conflictingToken = -1;
+    int exemplarRank = -1;
+    int conflictingRank = -1;
+    int closureConflictSlotToken = -1;
+    int closureConflictMappedToken = -1;
+    int closureConflictLeftRootSize = 0;
+    int closureConflictRightRootSize = 0;
+    int closureConflictLeftExemplarToken = -1;
+    int closureConflictRightExemplarToken = -1;
+    int closureConflictLeftExemplarRank = -1;
+    int closureConflictRightExemplarRank = -1;
+    int closureConflictLeftRepeatIndex = -1;
+    int closureConflictLeftModuleIndex = -1;
+    int closureConflictLeftCardIndex = -1;
+    int closureConflictRightRepeatIndex = -1;
+    int closureConflictRightModuleIndex = -1;
+    int closureConflictRightCardIndex = -1;
+    std::vector<FullDeckClosureConflict> closureConflicts;
+    std::array<int, 8> rootSampleTokens{};
+    int rootSampleCount = 0;
+    std::vector<int> rootMemberTokens;
+    std::vector<int> rootMemberRanks;
+    std::vector<int> rootMemberRepeatIndices;
+    std::vector<int> rootMemberModuleIndices;
+    std::vector<int> rootMemberCardIndices;
+    std::array<int, kRankCount> remainingCounts{};
 };
 
 struct ForwardValidationResult {
@@ -297,6 +368,7 @@ struct CycleSearchSummary {
     unsigned long long forwardValidatedCycles = 0;
     unsigned long long exactStateCap = 0;
     unsigned long long exactTargetMatches = 0;
+    bool exactTargetFullBalancedDeck = false;
     bool hasForwardValidatedCycle = false;
     CycleCandidate bestForwardValidatedCycle;
     SynthesizedDeckSketch bestForwardValidatedSketch;
@@ -1389,7 +1461,7 @@ const char* pickup_order_name(const PickupOrder order) {
     }
 }
 
-double cycle_candidate_score(const CycleCandidate& candidate);
+double cycle_candidate_score(const CycleCandidate& candidate, const Options* options = nullptr);
 
 void clear_cycle_inventory(CycleCandidate* candidate) {
     for (int rank = 0; rank < kRankCount; ++rank) {
@@ -1516,7 +1588,8 @@ std::vector<std::uint32_t> rotate_cycle_sequence(const std::vector<std::uint32_t
 }
 
 CycleCandidate normalize_closed_cycle_candidate(const CycleCandidate& candidate,
-                                                const std::vector<RelativeModule>& modules) {
+                                                const std::vector<RelativeModule>& modules,
+                                                const Options* options = nullptr) {
     CycleCandidate normalized = candidate;
     if (candidate.moduleIndices.empty()) {
         normalized.primitivePeriod = 0;
@@ -1555,7 +1628,7 @@ CycleCandidate normalize_closed_cycle_candidate(const CycleCandidate& candidate,
     normalized.netSwing = cycle_net_swing(normalized.moduleIndices, normalized.startLeader, modules);
     rebuild_cycle_inventory(&normalized, modules);
     normalized.couplingScore = cycle_coupling_score(normalized.moduleIndices, modules);
-    normalized.score = cycle_candidate_score(normalized);
+    normalized.score = cycle_candidate_score(normalized, options);
     return normalized;
 }
 
@@ -1675,6 +1748,680 @@ bool simulate_cycle_exact_periods(const CycleCandidate& candidate, const std::ve
            std::vector<std::uint8_t>(decks[1].begin(), decks[1].end()) == fullDecks[1];
 }
 
+struct FullDeckFeasibilityProbe {
+    bool rankConflict = false;
+    bool deckUnderflow = false;
+    bool periodOneRootRankConflict = false;
+    int distinctTouched[2] = {0, 0};
+    int totalDistinctTouched = 0;
+    int retouchedCards = 0;
+    int balanceGap = 0;
+    int periodOneConflictingRootSize = 0;
+    std::vector<int> periodOneRootMemberTokens;
+    std::vector<unsigned long long> periodOneClosureSlotPairs;
+};
+
+unsigned long long encode_full_deck_closure_slot_pair(const int slotToken, const int mappedToken) {
+    return (static_cast<unsigned long long>(static_cast<unsigned int>(slotToken)) << 32U) |
+           static_cast<unsigned long long>(static_cast<unsigned int>(mappedToken));
+}
+
+template <std::size_t N>
+bool full_deck_cycle_sequence_available(const std::array<std::uint32_t, N>& moduleIndices,
+                                        const std::vector<RelativeModule>& modules) {
+    for (const std::uint32_t moduleIndex : moduleIndices) {
+        if (moduleIndex >= modules.size()) {
+            return false;
+        }
+    }
+    return true;
+}
+
+template <std::size_t N>
+CycleCandidate make_full_deck_cycle_candidate(const std::array<std::uint32_t, N>& moduleIndices,
+                                              const std::vector<RelativeModule>& modules) {
+    CycleCandidate candidate{};
+    candidate.moduleIndices.assign(moduleIndices.begin(), moduleIndices.end());
+    candidate.startLeader = 0;
+    candidate.nextLeader = 0;
+    return normalize_closed_cycle_candidate(candidate, modules, nullptr);
+}
+
+const std::array<std::uint32_t, 6>& known_bad_full_deck_cycle_sequence() {
+    static constexpr std::array<std::uint32_t, 6> kKnownBadFamily = {16U, 1065U, 2583U, 1201U, 211U, 25U};
+    return kKnownBadFamily;
+}
+
+const std::array<std::uint32_t, 6>& known_bad_full_deck_two_trick_swap_sequence_one() {
+    static constexpr std::array<std::uint32_t, 6> kKnownBadFamily = {21U, 231U, 25U, 1077U, 3810U, 211U};
+    return kKnownBadFamily;
+}
+
+const std::array<std::uint32_t, 6>& known_bad_full_deck_two_trick_swap_sequence_two() {
+    static constexpr std::array<std::uint32_t, 6> kKnownBadFamily = {25U, 211U, 25U, 1077U, 3810U, 211U};
+    return kKnownBadFamily;
+}
+
+bool known_bad_full_deck_cycle_available(const std::vector<RelativeModule>& modules) {
+    return full_deck_cycle_sequence_available(known_bad_full_deck_cycle_sequence(), modules);
+}
+
+CycleCandidate make_known_bad_full_deck_cycle_candidate(const std::vector<RelativeModule>& modules) {
+    return make_full_deck_cycle_candidate(known_bad_full_deck_cycle_sequence(), modules);
+}
+
+bool candidate_contains_known_bad_full_deck_family(const CycleCandidate& candidate) {
+    const auto& kKnownBadFamily = known_bad_full_deck_cycle_sequence();
+    if (candidate.moduleIndices.size() < kKnownBadFamily.size()) {
+        return false;
+    }
+    for (std::size_t start = 0; start + kKnownBadFamily.size() <= candidate.moduleIndices.size(); ++start) {
+        for (std::size_t rotation = 0; rotation < kKnownBadFamily.size(); ++rotation) {
+            bool matches = true;
+            for (std::size_t index = 0; index < kKnownBadFamily.size(); ++index) {
+                if (candidate.moduleIndices[start + index] !=
+                    kKnownBadFamily[(rotation + index) % kKnownBadFamily.size()]) {
+                    matches = false;
+                    break;
+                }
+            }
+            if (matches) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool full_deck_probe_matches_known_bad_structure(const FullDeckFeasibilityProbe& probe,
+                                                 const FullDeckFeasibilityProbe& knownBadProbe) {
+    return probe.periodOneRootRankConflict && knownBadProbe.periodOneRootRankConflict &&
+           probe.periodOneRootMemberTokens == knownBadProbe.periodOneRootMemberTokens &&
+           probe.periodOneClosureSlotPairs == knownBadProbe.periodOneClosureSlotPairs;
+}
+
+FullDeckFeasibilityProbe probe_partial_full_deck_feasibility(const CycleCandidate& candidate,
+                                                             const std::vector<RelativeModule>& modules,
+                                                             const PickupOrder pickupOrder) {
+    constexpr int totalTokens = 52;
+    constexpr int playerDeckSize = 26;
+
+    FullDeckFeasibilityProbe probe{};
+    std::deque<int> tokenDecks[2];
+    std::array<int, totalTokens> tokenRanks{};
+    std::array<bool, totalTokens> tokenTouched{};
+    tokenRanks.fill(-1);
+    for (int player = 0; player < 2; ++player) {
+        const int offset = player * playerDeckSize;
+        for (int index = 0; index < playerDeckSize; ++index) {
+            tokenDecks[player].push_back(offset + index);
+        }
+    }
+
+    std::uint8_t leader = candidate.startLeader;
+    for (const std::uint32_t moduleIndex : candidate.moduleIndices) {
+        if (moduleIndex >= modules.size()) {
+            probe.deckUnderflow = true;
+            return probe;
+        }
+        const RelativeModule& module = modules[moduleIndex];
+        std::vector<int> pile;
+        pile.reserve(module.length);
+        const std::uint8_t trickLeader = leader;
+        for (int cardIndex = 0; cardIndex < module.length; ++cardIndex) {
+            const std::uint8_t owner = static_cast<std::uint8_t>(trickLeader ^ module.owners[cardIndex]);
+            if (tokenDecks[owner].empty()) {
+                probe.deckUnderflow = true;
+                return probe;
+            }
+            const int token = tokenDecks[owner].front();
+            tokenDecks[owner].pop_front();
+            if (tokenTouched[token]) {
+                ++probe.retouchedCards;
+                if (tokenRanks[token] != static_cast<int>(module.ranks[cardIndex])) {
+                    probe.rankConflict = true;
+                    return probe;
+                }
+            } else {
+                tokenTouched[token] = true;
+                tokenRanks[token] = static_cast<int>(module.ranks[cardIndex]);
+                ++probe.totalDistinctTouched;
+                ++probe.distinctTouched[token / playerDeckSize];
+            }
+            pile.push_back(token);
+        }
+        const std::uint8_t winner = static_cast<std::uint8_t>(trickLeader ^ module.winnerRelative);
+        append_pile_to_bottom(tokenDecks, pile, winner, pickupOrder);
+        leader = winner;
+    }
+
+    probe.balanceGap = iabs(static_cast<int>(tokenDecks[0].size()) - playerDeckSize) +
+                       iabs(static_cast<int>(tokenDecks[1].size()) - playerDeckSize);
+    if (leader != candidate.startLeader || static_cast<int>(tokenDecks[0].size()) != playerDeckSize ||
+        static_cast<int>(tokenDecks[1].size()) != playerDeckSize) {
+        return probe;
+    }
+
+    UnionFind dsu(totalTokens);
+    std::array<int, totalTokens> rootAssignedRanks{};
+    rootAssignedRanks.fill(-1);
+    for (int token = 0; token < totalTokens; ++token) {
+        if (tokenRanks[token] >= 0) {
+            rootAssignedRanks[token] = tokenRanks[token];
+        }
+    }
+    for (int player = 0; player < 2; ++player) {
+        const int offset = player * playerDeckSize;
+        for (int index = 0; index < playerDeckSize; ++index) {
+            const int slotToken = offset + index;
+            const int mappedToken = tokenDecks[player][index];
+            const int leftRoot = dsu.find(slotToken);
+            const int rightRoot = dsu.find(mappedToken);
+            if (leftRoot == rightRoot) {
+                continue;
+            }
+            if (rootAssignedRanks[leftRoot] >= 0 && rootAssignedRanks[rightRoot] >= 0 &&
+                rootAssignedRanks[leftRoot] != rootAssignedRanks[rightRoot]) {
+                probe.periodOneClosureSlotPairs.push_back(
+                    encode_full_deck_closure_slot_pair(slotToken, mappedToken));
+            }
+            dsu.unite(slotToken, mappedToken);
+            const int mergedRoot = dsu.find(slotToken);
+            const int absorbedRoot = mergedRoot == leftRoot ? rightRoot : leftRoot;
+            if (rootAssignedRanks[mergedRoot] == -1) {
+                rootAssignedRanks[mergedRoot] = rootAssignedRanks[absorbedRoot];
+            }
+        }
+    }
+
+    std::array<int, totalTokens> rootSizes{};
+    std::array<int, totalTokens> rootRanks{};
+    rootRanks.fill(-1);
+    for (int token = 0; token < totalTokens; ++token) {
+        ++rootSizes[dsu.find(token)];
+    }
+    for (int token = 0; token < totalTokens; ++token) {
+        if (tokenRanks[token] < 0) {
+            continue;
+        }
+        const int root = dsu.find(token);
+        if (rootRanks[root] == -1) {
+            rootRanks[root] = tokenRanks[token];
+            continue;
+        }
+        if (rootRanks[root] != tokenRanks[token]) {
+            probe.periodOneRootRankConflict = true;
+            probe.periodOneConflictingRootSize = rootSizes[root];
+            for (int sampleToken = 0; sampleToken < totalTokens; ++sampleToken) {
+                if (dsu.find(sampleToken) == root) {
+                    probe.periodOneRootMemberTokens.push_back(sampleToken);
+                }
+            }
+            std::sort(probe.periodOneClosureSlotPairs.begin(), probe.periodOneClosureSlotPairs.end());
+            probe.periodOneClosureSlotPairs.erase(
+                std::unique(probe.periodOneClosureSlotPairs.begin(), probe.periodOneClosureSlotPairs.end()),
+                probe.periodOneClosureSlotPairs.end());
+            return probe;
+        }
+    }
+    return probe;
+}
+
+double partial_full_deck_feasibility_bonus(const CycleCandidate& candidate,
+                                           const FullDeckFeasibilityProbe& probe) {
+    const int minPlayerTotal = std::min(candidate.playerTotals[0], candidate.playerTotals[1]);
+    if (minPlayerTotal < 12) {
+        return 0.0;
+    }
+
+    if (probe.deckUnderflow || probe.rankConflict) {
+        return -4000.0;
+    }
+
+    const int minDistinctTouched = std::min(probe.distinctTouched[0], probe.distinctTouched[1]);
+    const double fullnessScale = std::clamp(static_cast<double>(minPlayerTotal - 12) / 14.0, 0.0, 1.0);
+    const double balanceScale =
+        std::clamp(1.0 - static_cast<double>(iabs(candidate.playerTotals[0] - candidate.playerTotals[1])) / 26.0,
+                   0.0, 1.0);
+    double bonus = 0.0;
+    bonus += static_cast<double>(probe.totalDistinctTouched) * 10.0;
+    bonus += static_cast<double>(minDistinctTouched) * 18.0;
+    bonus -= static_cast<double>(probe.retouchedCards) * 14.0;
+    bonus -= static_cast<double>(probe.balanceGap) * 12.0;
+    if (probe.periodOneRootRankConflict) {
+        bonus -= 180.0 + static_cast<double>(probe.periodOneConflictingRootSize) * 16.0;
+    }
+    if (candidate_contains_known_bad_full_deck_family(candidate)) {
+        bonus -= 1800.0;
+    }
+    return bonus * (0.25 + 0.75 * fullnessScale * balanceScale);
+}
+
+double partial_full_deck_feasibility_bonus(const CycleCandidate& candidate,
+                                           const std::vector<RelativeModule>& modules,
+                                           const PickupOrder pickupOrder) {
+    const FullDeckFeasibilityProbe probe = probe_partial_full_deck_feasibility(candidate, modules, pickupOrder);
+    return partial_full_deck_feasibility_bonus(candidate, probe);
+}
+
+int full_deck_sketch_failure_stage(const FullDeckSketchFailureReason reason) {
+    switch (reason) {
+    case kSketchNotAttempted:
+        return 0;
+    case kSketchInventoryInvalid:
+        return 1;
+    case kSketchTokenDeckUnderflow:
+    case kSketchTokenRankConflict:
+        return 2;
+    case kSketchLeaderMismatch:
+        return 3;
+    case kSketchRootRankConflict:
+        return 4;
+    case kSketchRankCountOverflow:
+        return 5;
+    case kSketchRootAssignmentFailed:
+        return 6;
+    case kSketchMaterializationFailed:
+        return 7;
+    case kSketchExactReplayMismatch:
+        return 8;
+    default:
+        return 0;
+    }
+}
+
+void maybe_record_full_deck_sketch_failure(FullDeckSketchDiagnostic* best,
+                                           const FullDeckSketchDiagnostic& candidate) {
+    if (best == nullptr) {
+        return;
+    }
+    const int currentStage = full_deck_sketch_failure_stage(best->reason);
+    const int candidateStage = full_deck_sketch_failure_stage(candidate.reason);
+    if (candidateStage > currentStage ||
+        (candidateStage == currentStage && candidate.periodMultiplier > best->periodMultiplier)) {
+        *best = candidate;
+    }
+}
+
+const char* full_deck_sketch_failure_label(const FullDeckSketchFailureReason reason) {
+    switch (reason) {
+    case kSketchInventoryInvalid:
+        return "inventory-invalid";
+    case kSketchTokenDeckUnderflow:
+        return "token-deck-underflow";
+    case kSketchTokenRankConflict:
+        return "token-rank-conflict";
+    case kSketchLeaderMismatch:
+        return "period-not-closed";
+    case kSketchRootRankConflict:
+        return "root-rank-conflict";
+    case kSketchRankCountOverflow:
+        return "rank-count-overflow";
+    case kSketchRootAssignmentFailed:
+        return "root-assignment-failed";
+    case kSketchMaterializationFailed:
+        return "materialization-failed";
+    case kSketchExactReplayMismatch:
+        return "exact-replay-mismatch";
+    case kSketchNotAttempted:
+    default:
+        return "not-attempted";
+    }
+}
+
+std::string full_deck_sketch_token_label(const int token) {
+    if (token < 0) {
+        return "?";
+    }
+    std::ostringstream stream;
+    stream << 'P' << ((token / 26) + 1) << '[' << ((token % 26) + 1) << ']';
+    return stream.str();
+}
+
+std::string full_deck_sketch_origin_label(const int repeatIndex, const int moduleIndex, const int cardIndex) {
+    if (repeatIndex < 0 || moduleIndex < 0 || cardIndex < 0) {
+        return "unassigned";
+    }
+    std::ostringstream stream;
+    stream << 'r' << (repeatIndex + 1) << ":m" << (moduleIndex + 1) << ":c" << (cardIndex + 1);
+    return stream.str();
+}
+
+std::string full_deck_sketch_root_members_detail(const FullDeckSketchDiagnostic& diagnostic) {
+    std::ostringstream stream;
+    for (std::size_t index = 0; index < diagnostic.rootMemberTokens.size(); ++index) {
+        if (index > 0) {
+            stream << ", ";
+        }
+        stream << full_deck_sketch_token_label(diagnostic.rootMemberTokens[index]) << '=';
+        const int rank = diagnostic.rootMemberRanks[index];
+        if (rank >= 0) {
+            stream << rank_symbol(static_cast<std::uint8_t>(rank));
+        } else {
+            stream << '?';
+        }
+        const int repeatIndex = diagnostic.rootMemberRepeatIndices[index];
+        const int moduleIndex = diagnostic.rootMemberModuleIndices[index];
+        const int cardIndex = diagnostic.rootMemberCardIndices[index];
+        stream << '@' << full_deck_sketch_origin_label(repeatIndex, moduleIndex, cardIndex);
+    }
+    return stream.str();
+}
+
+std::vector<std::string> full_deck_sketch_root_member_entries(const FullDeckSketchDiagnostic& diagnostic) {
+    std::vector<std::string> entries;
+    entries.reserve(diagnostic.rootMemberTokens.size());
+    for (std::size_t index = 0; index < diagnostic.rootMemberTokens.size(); ++index) {
+        std::ostringstream stream;
+        stream << full_deck_sketch_token_label(diagnostic.rootMemberTokens[index]) << '=';
+        const int rank = diagnostic.rootMemberRanks[index];
+        if (rank >= 0) {
+            stream << rank_symbol(static_cast<std::uint8_t>(rank));
+        } else {
+            stream << '?';
+        }
+        stream << '@'
+               << full_deck_sketch_origin_label(diagnostic.rootMemberRepeatIndices[index],
+                                                diagnostic.rootMemberModuleIndices[index],
+                                                diagnostic.rootMemberCardIndices[index]);
+        entries.push_back(stream.str());
+    }
+    return entries;
+}
+
+std::vector<std::string> full_deck_sketch_root_member_slot_entries(const FullDeckSketchDiagnostic& diagnostic) {
+    std::vector<std::string> entries;
+    entries.reserve(diagnostic.rootMemberTokens.size());
+    for (const int token : diagnostic.rootMemberTokens) {
+        entries.push_back(full_deck_sketch_token_label(token));
+    }
+    return entries;
+}
+
+std::string full_deck_sketch_closure_conflict_detail(const FullDeckClosureConflict& conflict) {
+    std::ostringstream stream;
+    stream << "slot=" << full_deck_sketch_token_label(conflict.slotToken)
+           << " mapped-to=" << full_deck_sketch_token_label(conflict.mappedToken)
+           << " left-root(size=" << conflict.leftRootSize << ")="
+           << full_deck_sketch_token_label(conflict.leftExemplarToken) << ':';
+    if (conflict.leftExemplarRank >= 0) {
+        stream << rank_symbol(static_cast<std::uint8_t>(conflict.leftExemplarRank));
+    } else {
+        stream << '?';
+    }
+    stream << '@'
+           << full_deck_sketch_origin_label(conflict.leftRepeatIndex, conflict.leftModuleIndex,
+                                            conflict.leftCardIndex)
+           << " right-root(size=" << conflict.rightRootSize << ")="
+           << full_deck_sketch_token_label(conflict.rightExemplarToken) << ':';
+    if (conflict.rightExemplarRank >= 0) {
+        stream << rank_symbol(static_cast<std::uint8_t>(conflict.rightExemplarRank));
+    } else {
+        stream << '?';
+    }
+    stream << '@'
+           << full_deck_sketch_origin_label(conflict.rightRepeatIndex, conflict.rightModuleIndex,
+                                            conflict.rightCardIndex);
+    return stream.str();
+}
+
+std::string full_deck_sketch_closure_conflict_detail(const FullDeckSketchDiagnostic& diagnostic) {
+    const FullDeckClosureConflict conflict{
+        diagnostic.closureConflictSlotToken,
+        diagnostic.closureConflictMappedToken,
+        diagnostic.closureConflictLeftRootSize,
+        diagnostic.closureConflictRightRootSize,
+        diagnostic.closureConflictLeftExemplarToken,
+        diagnostic.closureConflictRightExemplarToken,
+        diagnostic.closureConflictLeftExemplarRank,
+        diagnostic.closureConflictRightExemplarRank,
+        diagnostic.closureConflictLeftRepeatIndex,
+        diagnostic.closureConflictLeftModuleIndex,
+        diagnostic.closureConflictLeftCardIndex,
+        diagnostic.closureConflictRightRepeatIndex,
+        diagnostic.closureConflictRightModuleIndex,
+        diagnostic.closureConflictRightCardIndex,
+    };
+    return full_deck_sketch_closure_conflict_detail(conflict);
+}
+
+std::vector<std::string> full_deck_sketch_closure_conflict_entries(const FullDeckSketchDiagnostic& diagnostic) {
+    std::vector<std::string> entries;
+    entries.reserve(diagnostic.closureConflicts.size());
+    for (const FullDeckClosureConflict& conflict : diagnostic.closureConflicts) {
+        entries.push_back(full_deck_sketch_closure_conflict_detail(conflict));
+    }
+    return entries;
+}
+
+std::vector<std::string> full_deck_sketch_closure_slot_entries(const FullDeckSketchDiagnostic& diagnostic) {
+    std::vector<std::string> entries;
+    entries.reserve(diagnostic.closureConflicts.size());
+    for (const FullDeckClosureConflict& conflict : diagnostic.closureConflicts) {
+        std::ostringstream stream;
+        stream << "slot=" << full_deck_sketch_token_label(conflict.slotToken)
+               << " mapped-to=" << full_deck_sketch_token_label(conflict.mappedToken);
+        entries.push_back(stream.str());
+    }
+    return entries;
+}
+
+std::vector<std::string> subtract_full_deck_sketch_entries(const std::vector<std::string>& lhs,
+                                                           const std::vector<std::string>& rhs) {
+    std::unordered_set<std::string> rhsSet(rhs.begin(), rhs.end());
+    std::vector<std::string> difference;
+    difference.reserve(lhs.size());
+    for (const std::string& entry : lhs) {
+        if (rhsSet.find(entry) == rhsSet.end()) {
+            difference.push_back(entry);
+        }
+    }
+    return difference;
+}
+
+std::vector<std::string> intersect_full_deck_sketch_entries(const std::vector<std::string>& lhs,
+                                                            const std::vector<std::string>& rhs) {
+    std::unordered_set<std::string> rhsSet(rhs.begin(), rhs.end());
+    std::unordered_set<std::string> emitted;
+    std::vector<std::string> shared;
+    shared.reserve(std::min(lhs.size(), rhs.size()));
+    for (const std::string& entry : lhs) {
+        if (rhsSet.find(entry) == rhsSet.end()) {
+            continue;
+        }
+        if (!emitted.emplace(entry).second) {
+            continue;
+        }
+        shared.push_back(entry);
+    }
+    return shared;
+}
+
+void print_full_deck_sketch_entry_difference_block(const char* label, const std::vector<std::string>& entries) {
+    std::cout << "      " << label << ':' << std::endl;
+    if (entries.empty()) {
+        std::cout << "        none" << std::endl;
+        return;
+    }
+    for (std::size_t index = 0; index < entries.size(); ++index) {
+        std::cout << "        " << (index + 1) << ". " << entries[index] << std::endl;
+    }
+}
+
+void print_full_deck_sketch_family_comparison_with_labels(const std::string& lhsLabel,
+                                                          const FullDeckSketchDiagnostic& lhs,
+                                                          const std::string& rhsLabel,
+                                                          const FullDeckSketchDiagnostic& rhs,
+                                                          const char* headingLabel) {
+    const std::vector<std::string> lhsRootEntries = full_deck_sketch_root_member_entries(lhs);
+    const std::vector<std::string> rhsRootEntries = full_deck_sketch_root_member_entries(rhs);
+    const std::vector<std::string> lhsClosureEntries = full_deck_sketch_closure_conflict_entries(lhs);
+    const std::vector<std::string> rhsClosureEntries = full_deck_sketch_closure_conflict_entries(rhs);
+    const std::vector<std::string> lhsRootOnly =
+        subtract_full_deck_sketch_entries(lhsRootEntries, rhsRootEntries);
+    const std::vector<std::string> rhsRootOnly =
+        subtract_full_deck_sketch_entries(rhsRootEntries, lhsRootEntries);
+    const std::vector<std::string> lhsClosureOnly =
+        subtract_full_deck_sketch_entries(lhsClosureEntries, rhsClosureEntries);
+    const std::vector<std::string> rhsClosureOnly =
+        subtract_full_deck_sketch_entries(rhsClosureEntries, lhsClosureEntries);
+    const std::vector<std::string> lhsRootSlotEntries = full_deck_sketch_root_member_slot_entries(lhs);
+    const std::vector<std::string> rhsRootSlotEntries = full_deck_sketch_root_member_slot_entries(rhs);
+    const std::vector<std::string> lhsClosureSlotEntries = full_deck_sketch_closure_slot_entries(lhs);
+    const std::vector<std::string> rhsClosureSlotEntries = full_deck_sketch_closure_slot_entries(rhs);
+    const std::vector<std::string> sharedRootSlots =
+        intersect_full_deck_sketch_entries(lhsRootSlotEntries, rhsRootSlotEntries);
+    const std::vector<std::string> sharedClosureSlots =
+        intersect_full_deck_sketch_entries(lhsClosureSlotEntries, rhsClosureSlotEntries);
+    const std::vector<std::string> lhsRootSlotOnly =
+        subtract_full_deck_sketch_entries(lhsRootSlotEntries, rhsRootSlotEntries);
+    const std::vector<std::string> rhsRootSlotOnly =
+        subtract_full_deck_sketch_entries(rhsRootSlotEntries, lhsRootSlotEntries);
+    const std::vector<std::string> lhsClosureSlotOnly =
+        subtract_full_deck_sketch_entries(lhsClosureSlotEntries, rhsClosureSlotEntries);
+    const std::vector<std::string> rhsClosureSlotOnly =
+        subtract_full_deck_sketch_entries(rhsClosureSlotEntries, lhsClosureSlotEntries);
+    std::cout << "      " << headingLabel << ": " << lhsLabel << " vs " << rhsLabel << std::endl;
+    std::string label = "root-members only in " + lhsLabel;
+    print_full_deck_sketch_entry_difference_block(label.c_str(), lhsRootOnly);
+    label = "root-members only in " + rhsLabel;
+    print_full_deck_sketch_entry_difference_block(label.c_str(), rhsRootOnly);
+    label = "closure merges only in " + lhsLabel;
+    print_full_deck_sketch_entry_difference_block(label.c_str(), lhsClosureOnly);
+    label = "closure merges only in " + rhsLabel;
+    print_full_deck_sketch_entry_difference_block(label.c_str(), rhsClosureOnly);
+
+    std::cout << "      slot-key comparison: shared root-member slots=" << sharedRootSlots.size() << '/'
+              << lhsRootSlotEntries.size() << " vs " << rhsRootSlotEntries.size()
+              << ", shared closure slot-pairs=" << sharedClosureSlots.size() << '/'
+              << lhsClosureSlotEntries.size() << " vs " << rhsClosureSlotEntries.size() << std::endl;
+    label = "root-member slots only in " + lhsLabel;
+    print_full_deck_sketch_entry_difference_block(label.c_str(), lhsRootSlotOnly);
+    label = "root-member slots only in " + rhsLabel;
+    print_full_deck_sketch_entry_difference_block(label.c_str(), rhsRootSlotOnly);
+    label = "closure slot-pairs only in " + lhsLabel;
+    print_full_deck_sketch_entry_difference_block(label.c_str(), lhsClosureSlotOnly);
+    label = "closure slot-pairs only in " + rhsLabel;
+    print_full_deck_sketch_entry_difference_block(label.c_str(), rhsClosureSlotOnly);
+}
+
+void print_full_deck_sketch_family_comparison(const int lhsIndex, const FullDeckSketchDiagnostic& lhs,
+                                              const int rhsIndex, const FullDeckSketchDiagnostic& rhs) {
+    print_full_deck_sketch_family_comparison_with_labels("candidate #" + std::to_string(lhsIndex), lhs,
+                                                         "candidate #" + std::to_string(rhsIndex), rhs,
+                                                         "sibling family comparison");
+}
+
+void print_cycle_module_substitution_comparison(const std::string& lhsLabel, const CycleCandidate& lhs,
+                                                const std::string& rhsLabel, const CycleCandidate& rhs,
+                                                const std::vector<RelativeModule>& modules) {
+    std::cout << "      module substitution comparison: " << lhsLabel << " vs " << rhsLabel << std::endl;
+    const std::vector<std::uint8_t> lhsLeaders = cycle_leader_prefix(lhs.moduleIndices, lhs.startLeader, modules);
+    const std::vector<std::uint8_t> rhsLeaders = cycle_leader_prefix(rhs.moduleIndices, rhs.startLeader, modules);
+    const std::size_t sharedLength = std::min(lhs.moduleIndices.size(), rhs.moduleIndices.size());
+    std::size_t differenceCount = 0;
+    for (std::size_t index = 0; index < sharedLength; ++index) {
+        if (lhs.moduleIndices[index] == rhs.moduleIndices[index]) {
+            continue;
+        }
+        ++differenceCount;
+        const std::uint32_t lhsModuleIndex = lhs.moduleIndices[index];
+        const std::uint32_t rhsModuleIndex = rhs.moduleIndices[index];
+        std::cout << "        trick " << (index + 1) << ": " << lhsLabel << " leader-before=P"
+                  << static_cast<int>(lhsLeaders[index] + 1) << " module=" << lhsModuleIndex << ' '
+                  << module_to_string(modules[lhsModuleIndex]) << " | " << rhsLabel << " leader-before=P"
+                  << static_cast<int>(rhsLeaders[index] + 1) << " module=" << rhsModuleIndex << ' '
+                  << module_to_string(modules[rhsModuleIndex]) << std::endl;
+    }
+    for (std::size_t index = sharedLength; index < lhs.moduleIndices.size(); ++index) {
+        ++differenceCount;
+        const std::uint32_t lhsModuleIndex = lhs.moduleIndices[index];
+        std::cout << "        trick " << (index + 1) << ": " << lhsLabel << " only leader-before=P"
+                  << static_cast<int>(lhsLeaders[index] + 1) << " module=" << lhsModuleIndex << ' '
+                  << module_to_string(modules[lhsModuleIndex]) << std::endl;
+    }
+    for (std::size_t index = sharedLength; index < rhs.moduleIndices.size(); ++index) {
+        ++differenceCount;
+        const std::uint32_t rhsModuleIndex = rhs.moduleIndices[index];
+        std::cout << "        trick " << (index + 1) << ": " << rhsLabel << " only leader-before=P"
+                  << static_cast<int>(rhsLeaders[index] + 1) << " module=" << rhsModuleIndex << ' '
+                  << module_to_string(modules[rhsModuleIndex]) << std::endl;
+    }
+    if (differenceCount == 0) {
+        std::cout << "        none" << std::endl;
+    }
+}
+
+std::string full_deck_sketch_failure_detail(const FullDeckSketchDiagnostic& diagnostic) {
+    std::ostringstream stream;
+    auto append_remaining_counts = [&]() {
+        stream << "S:" << diagnostic.remainingCounts[kSpot] << " J:" << diagnostic.remainingCounts[kJack]
+               << " Q:" << diagnostic.remainingCounts[kQueen] << " K:" << diagnostic.remainingCounts[kKing]
+               << " A:" << diagnostic.remainingCounts[kAce];
+    };
+    auto append_token_label = [&](const int token) {
+        stream << full_deck_sketch_token_label(token);
+    };
+    auto append_root_sample = [&]() {
+        stream << '{';
+        for (int index = 0; index < diagnostic.rootSampleCount; ++index) {
+            if (index > 0) {
+                stream << ',';
+            }
+            append_token_label(diagnostic.rootSampleTokens[index]);
+        }
+        stream << '}';
+    };
+    switch (diagnostic.reason) {
+    case kSketchInventoryInvalid:
+        stream << "cycle inventory does not fit inside a single 52-card deck";
+        break;
+    case kSketchTokenDeckUnderflow:
+        stream << "repeat=" << diagnostic.repeatIndex + 1 << " module-offset=" << diagnostic.moduleIndex + 1
+               << " card-offset=" << diagnostic.cardIndex + 1;
+        break;
+    case kSketchTokenRankConflict:
+        stream << "repeat=" << diagnostic.repeatIndex + 1 << " module-offset=" << diagnostic.moduleIndex + 1
+               << " card-offset=" << diagnostic.cardIndex + 1;
+        break;
+    case kSketchLeaderMismatch:
+        stream << "period=" << diagnostic.periodMultiplier << " ended with leader=P" << (diagnostic.endingLeader + 1)
+               << " deck-sizes=" << diagnostic.endingDeckSizes[0] << '/' << diagnostic.endingDeckSizes[1];
+        break;
+    case kSketchRootRankConflict:
+        stream << "period=" << diagnostic.periodMultiplier << " root-size=" << diagnostic.rootSize
+               << " exemplar=";
+        append_token_label(diagnostic.exemplarToken);
+        stream << ':' << rank_symbol(static_cast<std::uint8_t>(diagnostic.exemplarRank)) << " conflicting=";
+        append_token_label(diagnostic.conflictingToken);
+        stream << ':' << rank_symbol(static_cast<std::uint8_t>(diagnostic.conflictingRank)) << " root-sample=";
+        append_root_sample();
+        break;
+    case kSketchRankCountOverflow:
+         stream << "period=" << diagnostic.periodMultiplier << " root-size=" << diagnostic.rootSize << " remaining{";
+         append_remaining_counts();
+         stream << '}';
+        break;
+    case kSketchRootAssignmentFailed:
+        stream << "period=" << diagnostic.periodMultiplier << " unassigned-roots=" << diagnostic.unassignedRootCount
+             << " largest-root=" << diagnostic.largestUnassignedRoot << " remaining{";
+         append_remaining_counts();
+         stream << '}';
+        break;
+    case kSketchMaterializationFailed:
+        stream << "period=" << diagnostic.periodMultiplier;
+        break;
+    case kSketchExactReplayMismatch:
+        stream << "period=" << diagnostic.periodMultiplier;
+        break;
+    case kSketchNotAttempted:
+    default:
+        stream << "no sketch attempt recorded";
+        break;
+    }
+    return stream.str();
+}
+
 bool assign_cycle_root_ranks_recursive(const std::vector<int>& roots, const std::vector<int>& rootSizes,
                                        const int index, int remainingCounts[kRankCount],
                                        std::vector<int>* rootRanks) {
@@ -1698,12 +2445,17 @@ bool assign_cycle_root_ranks_recursive(const std::vector<int>& roots, const std:
     return false;
 }
 
-SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candidate,
-                                                   const std::vector<RelativeModule>& modules,
-                                                   const PickupOrder pickupOrder) {
+SynthesizedDeckSketch synthesize_cycle_deck_sketch_impl(const CycleCandidate& candidate,
+                                                        const std::vector<RelativeModule>& modules,
+                                                        const PickupOrder pickupOrder,
+                                                        FullDeckSketchDiagnostic* diagnostic) {
     SynthesizedDeckSketch sketch{};
+    if (diagnostic != nullptr) {
+        *diagnostic = FullDeckSketchDiagnostic{};
+    }
     const CycleInventoryProfile inventory = analyze_cycle_inventory(candidate, modules);
     if (!inventory.valid) {
+        maybe_record_full_deck_sketch_failure(diagnostic, {kSketchInventoryInvalid});
         return sketch;
     }
 
@@ -1713,6 +2465,9 @@ SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candida
     for (int periodMultiplier = 1; periodMultiplier <= maxPeriodMultiplier; ++periodMultiplier) {
         std::deque<int> tokenDecks[2];
         std::vector<int> tokenRank(totalTokens, -1);
+        std::vector<int> tokenAssignedRepeat(totalTokens, -1);
+        std::vector<int> tokenAssignedModule(totalTokens, -1);
+        std::vector<int> tokenAssignedCard(totalTokens, -1);
         std::vector<bool> tokenTouched(totalTokens, false);
         for (int player = 0; player < 2; ++player) {
             const int offset = player * playerDeckSize;
@@ -1724,9 +2479,16 @@ SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candida
         std::uint8_t leader = candidate.startLeader;
         bool periodValid = true;
         for (int repeat = 0; repeat < periodMultiplier && periodValid; ++repeat) {
-            for (const std::uint32_t moduleIndex : candidate.moduleIndices) {
+            for (std::size_t sequenceIndex = 0; sequenceIndex < candidate.moduleIndices.size(); ++sequenceIndex) {
+                const std::uint32_t moduleIndex = candidate.moduleIndices[sequenceIndex];
                 if (moduleIndex >= modules.size()) {
                     periodValid = false;
+                    FullDeckSketchDiagnostic failure{};
+                    failure.reason = kSketchTokenDeckUnderflow;
+                    failure.periodMultiplier = periodMultiplier;
+                    failure.repeatIndex = repeat;
+                    failure.moduleIndex = static_cast<int>(sequenceIndex);
+                    maybe_record_full_deck_sketch_failure(diagnostic, failure);
                     break;
                 }
                 const RelativeModule& module = modules[moduleIndex];
@@ -1737,13 +2499,32 @@ SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candida
                     const std::uint8_t owner = static_cast<std::uint8_t>(trickLeader ^ module.owners[cardIndex]);
                     if (tokenDecks[owner].empty()) {
                         periodValid = false;
+                        FullDeckSketchDiagnostic failure{};
+                        failure.reason = kSketchTokenDeckUnderflow;
+                        failure.periodMultiplier = periodMultiplier;
+                        failure.repeatIndex = repeat;
+                        failure.moduleIndex = static_cast<int>(sequenceIndex);
+                        failure.cardIndex = cardIndex;
+                        maybe_record_full_deck_sketch_failure(diagnostic, failure);
                         break;
                     }
                     const int token = tokenDecks[owner].front();
                     tokenDecks[owner].pop_front();
                     if (tokenRank[token] != -1 && tokenRank[token] != module.ranks[cardIndex]) {
                         periodValid = false;
+                        FullDeckSketchDiagnostic failure{};
+                        failure.reason = kSketchTokenRankConflict;
+                        failure.periodMultiplier = periodMultiplier;
+                        failure.repeatIndex = repeat;
+                        failure.moduleIndex = static_cast<int>(sequenceIndex);
+                        failure.cardIndex = cardIndex;
+                        maybe_record_full_deck_sketch_failure(diagnostic, failure);
                         break;
+                    }
+                    if (tokenRank[token] == -1) {
+                        tokenAssignedRepeat[token] = repeat;
+                        tokenAssignedModule[token] = static_cast<int>(sequenceIndex);
+                        tokenAssignedCard[token] = cardIndex;
                     }
                     tokenRank[token] = module.ranks[cardIndex];
                     tokenTouched[token] = true;
@@ -1757,20 +2538,111 @@ SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candida
                 leader = winner;
             }
         }
-        if (!periodValid || leader != candidate.startLeader || static_cast<int>(tokenDecks[0].size()) != playerDeckSize ||
+        if (!periodValid) {
+            continue;
+        }
+        if (leader != candidate.startLeader || static_cast<int>(tokenDecks[0].size()) != playerDeckSize ||
             static_cast<int>(tokenDecks[1].size()) != playerDeckSize) {
+            FullDeckSketchDiagnostic failure{};
+            failure.reason = kSketchLeaderMismatch;
+            failure.periodMultiplier = periodMultiplier;
+            failure.endingLeader = leader;
+            failure.endingDeckSizes[0] = static_cast<int>(tokenDecks[0].size());
+            failure.endingDeckSizes[1] = static_cast<int>(tokenDecks[1].size());
+            maybe_record_full_deck_sketch_failure(diagnostic, failure);
             continue;
         }
 
         UnionFind dsu(totalTokens);
+        std::vector<int> rootAssignedRank(totalTokens, -1);
+        std::vector<int> rootAssignedToken(totalTokens, -1);
+        std::vector<int> rootAssignedRepeat(totalTokens, -1);
+        std::vector<int> rootAssignedModule(totalTokens, -1);
+        std::vector<int> rootAssignedCard(totalTokens, -1);
+        std::vector<int> rootSizes(totalTokens, 0);
+        for (int token = 0; token < totalTokens; ++token) {
+            rootSizes[token] = 1;
+            if (tokenRank[token] >= 0) {
+                rootAssignedRank[token] = tokenRank[token];
+                rootAssignedToken[token] = token;
+                rootAssignedRepeat[token] = tokenAssignedRepeat[token];
+                rootAssignedModule[token] = tokenAssignedModule[token];
+                rootAssignedCard[token] = tokenAssignedCard[token];
+            }
+        }
+        FullDeckSketchDiagnostic closureConflict{};
+        bool closureConflictRecorded = false;
+        std::vector<FullDeckClosureConflict> closureConflicts;
         for (int player = 0; player < 2; ++player) {
             const int offset = player * playerDeckSize;
             for (int index = 0; index < playerDeckSize; ++index) {
-                dsu.unite(offset + index, tokenDecks[player][index]);
+                const int slotToken = offset + index;
+                const int mappedToken = tokenDecks[player][index];
+                int leftRoot = dsu.find(slotToken);
+                int rightRoot = dsu.find(mappedToken);
+                if (leftRoot == rightRoot) {
+                    continue;
+                }
+                if (!closureConflictRecorded && rootAssignedRank[leftRoot] >= 0 && rootAssignedRank[rightRoot] >= 0 &&
+                    rootAssignedRank[leftRoot] != rootAssignedRank[rightRoot]) {
+                    closureConflictRecorded = true;
+                    closureConflict.reason = kSketchRootRankConflict;
+                    closureConflict.periodMultiplier = periodMultiplier;
+                    closureConflict.closureConflictSlotToken = slotToken;
+                    closureConflict.closureConflictMappedToken = mappedToken;
+                    closureConflict.closureConflictLeftRootSize = rootSizes[leftRoot];
+                    closureConflict.closureConflictRightRootSize = rootSizes[rightRoot];
+                    closureConflict.closureConflictLeftExemplarToken = rootAssignedToken[leftRoot];
+                    closureConflict.closureConflictRightExemplarToken = rootAssignedToken[rightRoot];
+                    closureConflict.closureConflictLeftExemplarRank = rootAssignedRank[leftRoot];
+                    closureConflict.closureConflictRightExemplarRank = rootAssignedRank[rightRoot];
+                    closureConflict.closureConflictLeftRepeatIndex = rootAssignedRepeat[leftRoot];
+                    closureConflict.closureConflictLeftModuleIndex = rootAssignedModule[leftRoot];
+                    closureConflict.closureConflictLeftCardIndex = rootAssignedCard[leftRoot];
+                    closureConflict.closureConflictRightRepeatIndex = rootAssignedRepeat[rightRoot];
+                    closureConflict.closureConflictRightModuleIndex = rootAssignedModule[rightRoot];
+                    closureConflict.closureConflictRightCardIndex = rootAssignedCard[rightRoot];
+                }
+                if (rootAssignedRank[leftRoot] >= 0 && rootAssignedRank[rightRoot] >= 0 &&
+                    rootAssignedRank[leftRoot] != rootAssignedRank[rightRoot]) {
+                    closureConflicts.push_back({
+                        slotToken,
+                        mappedToken,
+                        rootSizes[leftRoot],
+                        rootSizes[rightRoot],
+                        rootAssignedToken[leftRoot],
+                        rootAssignedToken[rightRoot],
+                        rootAssignedRank[leftRoot],
+                        rootAssignedRank[rightRoot],
+                        rootAssignedRepeat[leftRoot],
+                        rootAssignedModule[leftRoot],
+                        rootAssignedCard[leftRoot],
+                        rootAssignedRepeat[rightRoot],
+                        rootAssignedModule[rightRoot],
+                        rootAssignedCard[rightRoot],
+                    });
+                }
+                dsu.unite(slotToken, mappedToken);
+                const int mergedRoot = dsu.find(slotToken);
+                const int absorbedRoot = mergedRoot == leftRoot ? rightRoot : leftRoot;
+                rootSizes[mergedRoot] = rootSizes[leftRoot] + rootSizes[rightRoot];
+                if (rootAssignedRank[mergedRoot] == -1) {
+                    rootAssignedRank[mergedRoot] = rootAssignedRank[absorbedRoot];
+                    rootAssignedToken[mergedRoot] = rootAssignedToken[absorbedRoot];
+                    rootAssignedRepeat[mergedRoot] = rootAssignedRepeat[absorbedRoot];
+                    rootAssignedModule[mergedRoot] = rootAssignedModule[absorbedRoot];
+                    rootAssignedCard[mergedRoot] = rootAssignedCard[absorbedRoot];
+                }
             }
         }
 
+        std::fill(rootSizes.begin(), rootSizes.end(), 0);
+        for (int token = 0; token < totalTokens; ++token) {
+            ++rootSizes[dsu.find(token)];
+        }
+
         std::vector<int> classRank(totalTokens, -1);
+        std::vector<int> classToken(totalTokens, -1);
         bool rankValid = true;
         for (int token = 0; token < totalTokens; ++token) {
             if (tokenRank[token] < 0) {
@@ -1779,18 +2651,53 @@ SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candida
             const int root = dsu.find(token);
             if (classRank[root] == -1) {
                 classRank[root] = tokenRank[token];
+                classToken[root] = token;
             } else if (classRank[root] != tokenRank[token]) {
                 rankValid = false;
+                FullDeckSketchDiagnostic failure{};
+                failure.reason = kSketchRootRankConflict;
+                failure.periodMultiplier = periodMultiplier;
+                failure.rootSize = rootSizes[root];
+                failure.exemplarToken = classToken[root];
+                failure.conflictingToken = token;
+                failure.exemplarRank = classRank[root];
+                failure.conflictingRank = tokenRank[token];
+                if (closureConflictRecorded) {
+                    failure.closureConflictSlotToken = closureConflict.closureConflictSlotToken;
+                    failure.closureConflictMappedToken = closureConflict.closureConflictMappedToken;
+                    failure.closureConflictLeftRootSize = closureConflict.closureConflictLeftRootSize;
+                    failure.closureConflictRightRootSize = closureConflict.closureConflictRightRootSize;
+                    failure.closureConflictLeftExemplarToken = closureConflict.closureConflictLeftExemplarToken;
+                    failure.closureConflictRightExemplarToken = closureConflict.closureConflictRightExemplarToken;
+                    failure.closureConflictLeftExemplarRank = closureConflict.closureConflictLeftExemplarRank;
+                    failure.closureConflictRightExemplarRank = closureConflict.closureConflictRightExemplarRank;
+                    failure.closureConflictLeftRepeatIndex = closureConflict.closureConflictLeftRepeatIndex;
+                    failure.closureConflictLeftModuleIndex = closureConflict.closureConflictLeftModuleIndex;
+                    failure.closureConflictLeftCardIndex = closureConflict.closureConflictLeftCardIndex;
+                    failure.closureConflictRightRepeatIndex = closureConflict.closureConflictRightRepeatIndex;
+                    failure.closureConflictRightModuleIndex = closureConflict.closureConflictRightModuleIndex;
+                    failure.closureConflictRightCardIndex = closureConflict.closureConflictRightCardIndex;
+                }
+                failure.closureConflicts = closureConflicts;
+                for (int sampleToken = 0; sampleToken < totalTokens; ++sampleToken) {
+                    if (dsu.find(sampleToken) != root) {
+                        continue;
+                    }
+                    failure.rootMemberTokens.push_back(sampleToken);
+                    failure.rootMemberRanks.push_back(tokenRank[sampleToken]);
+                    failure.rootMemberRepeatIndices.push_back(tokenAssignedRepeat[sampleToken]);
+                    failure.rootMemberModuleIndices.push_back(tokenAssignedModule[sampleToken]);
+                    failure.rootMemberCardIndices.push_back(tokenAssignedCard[sampleToken]);
+                    if (failure.rootSampleCount < static_cast<int>(failure.rootSampleTokens.size())) {
+                        failure.rootSampleTokens[failure.rootSampleCount++] = sampleToken;
+                    }
+                }
+                maybe_record_full_deck_sketch_failure(diagnostic, failure);
                 break;
             }
         }
         if (!rankValid) {
             continue;
-        }
-
-        std::vector<int> rootSizes(totalTokens, 0);
-        for (int token = 0; token < totalTokens; ++token) {
-            ++rootSizes[dsu.find(token)];
         }
 
         int remainingCounts[kRankCount] = {static_cast<int>(kCardLimits[0]), static_cast<int>(kCardLimits[1]),
@@ -1806,6 +2713,14 @@ SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candida
                 remainingCounts[classRank[root]] -= rootSizes[root];
                 if (remainingCounts[classRank[root]] < 0) {
                     countsValid = false;
+                    FullDeckSketchDiagnostic failure{};
+                    failure.reason = kSketchRankCountOverflow;
+                    failure.periodMultiplier = periodMultiplier;
+                    failure.rootSize = rootSizes[root];
+                    for (int rank = 0; rank < kRankCount; ++rank) {
+                        failure.remainingCounts[rank] = remainingCounts[rank];
+                    }
+                    maybe_record_full_deck_sketch_failure(diagnostic, failure);
                     break;
                 }
             } else {
@@ -1819,6 +2734,15 @@ SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candida
             return rootSizes[lhs] > rootSizes[rhs];
         });
         if (!assign_cycle_root_ranks_recursive(unassignedRoots, rootSizes, 0, remainingCounts, &classRank)) {
+            FullDeckSketchDiagnostic failure{};
+            failure.reason = kSketchRootAssignmentFailed;
+            failure.periodMultiplier = periodMultiplier;
+            failure.unassignedRootCount = static_cast<int>(unassignedRoots.size());
+            failure.largestUnassignedRoot = unassignedRoots.empty() ? 0 : rootSizes[unassignedRoots.front()];
+            for (int rank = 0; rank < kRankCount; ++rank) {
+                failure.remainingCounts[rank] = remainingCounts[rank];
+            }
+            maybe_record_full_deck_sketch_failure(diagnostic, failure);
             continue;
         }
 
@@ -1833,6 +2757,10 @@ SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candida
                 const int rank = classRank[dsu.find(token)];
                 if (rank < 0 || rank >= kRankCount) {
                     countsValid = false;
+                    FullDeckSketchDiagnostic failure{};
+                    failure.reason = kSketchMaterializationFailed;
+                    failure.periodMultiplier = periodMultiplier;
+                    maybe_record_full_deck_sketch_failure(diagnostic, failure);
                     break;
                 }
                 candidateSketch.decks[player].push_back(static_cast<std::uint8_t>(rank));
@@ -1846,14 +2774,33 @@ SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candida
                 break;
             }
         }
-        if (!countsValid ||
-            !simulate_cycle_exact_periods(candidate, modules, candidateSketch.decks, periodMultiplier, pickupOrder)) {
+        if (!countsValid) {
+            continue;
+        }
+        if (!simulate_cycle_exact_periods(candidate, modules, candidateSketch.decks, periodMultiplier, pickupOrder)) {
+            FullDeckSketchDiagnostic failure{};
+            failure.reason = kSketchExactReplayMismatch;
+            failure.periodMultiplier = periodMultiplier;
+            maybe_record_full_deck_sketch_failure(diagnostic, failure);
             continue;
         }
         candidateSketch.valid = true;
         return candidateSketch;
     }
     return sketch;
+}
+
+SynthesizedDeckSketch synthesize_cycle_deck_sketch(const CycleCandidate& candidate,
+                                                   const std::vector<RelativeModule>& modules,
+                                                   const PickupOrder pickupOrder) {
+    return synthesize_cycle_deck_sketch_impl(candidate, modules, pickupOrder, nullptr);
+}
+
+SynthesizedDeckSketch synthesize_cycle_deck_sketch_with_diagnostic(const CycleCandidate& candidate,
+                                                                   const std::vector<RelativeModule>& modules,
+                                                                   const PickupOrder pickupOrder,
+                                                                   FullDeckSketchDiagnostic* diagnostic) {
+    return synthesize_cycle_deck_sketch_impl(candidate, modules, pickupOrder, diagnostic);
 }
 
 std::string forward_state_key(const std::deque<std::uint8_t> decks[2], const std::vector<std::uint8_t>& pile,
@@ -2056,6 +3003,20 @@ bool inventory_matches_target_piece_cards(const CycleInventoryProfile& inventory
            inventory.playerTotals[1] == targetPieceCards;
 }
 
+bool target_full_balanced_deck_requested(const Options& options) {
+    return options.exactTargetFullBalancedDeck || options.exactTargetPieceCards >= 26;
+}
+
+const char* forward_validation_status_label(const ForwardValidationResult& validation) {
+    if (validation.repeated) {
+        return "repeated";
+    }
+    if (validation.ended) {
+        return "finite";
+    }
+    return "unresolved";
+}
+
 ExactReservoirSearchResult exact_search_small_reservoir_inventory(const CycleInventoryProfile& inventory,
                                                                   const std::uint8_t startLeader,
                                                                   const PickupOrder pickupOrder,
@@ -2162,21 +3123,31 @@ ExactReservoirBatchSummary evaluate_exact_small_reservoir_batch(const std::vecto
     return summary;
 }
 
-double cycle_candidate_score(const CycleCandidate& candidate) {
+double cycle_candidate_score(const CycleCandidate& candidate, const Options* options) {
     const int touchedCards = cycle_total_touched_cards(candidate);
     const int rankOverflow = cycle_rank_overflow(candidate);
     const int playerOverflow = cycle_player_overflow(candidate);
     const int playerImbalance = iabs(candidate.playerTotals[0] - candidate.playerTotals[1]);
+    const int minPlayerTotal = std::min(candidate.playerTotals[0], candidate.playerTotals[1]);
     const bool inventoryFitsSingleDeck = rankOverflow == 0 && playerOverflow == 0;
     const bool leaderClosed = candidate.nextLeader == candidate.startLeader;
+    const bool targetFullBalancedDeck = options != nullptr && target_full_balanced_deck_requested(*options);
 
     double score = 0.0;
     score -= static_cast<double>(rankOverflow) * 5000.0;
     score -= static_cast<double>(playerOverflow) * 2500.0;
     score -= static_cast<double>(iabs(candidate.netSwing)) * 180.0;
-    score -= static_cast<double>(playerImbalance) * 24.0;
-    score -= static_cast<double>(touchedCards) * 10.0;
-    score += static_cast<double>(candidate.moduleIndices.size()) * 18.0;
+    score -= static_cast<double>(playerImbalance) * (targetFullBalancedDeck ? 36.0 : 24.0);
+    if (targetFullBalancedDeck) {
+        const int fullnessGap = iabs(26 - candidate.playerTotals[0]) + iabs(26 - candidate.playerTotals[1]);
+        score += static_cast<double>(touchedCards) * 14.0;
+        score += static_cast<double>(minPlayerTotal) * 40.0;
+        score -= static_cast<double>(fullnessGap) * 28.0;
+        score += static_cast<double>(candidate.moduleIndices.size()) * 22.0;
+    } else {
+        score -= static_cast<double>(touchedCards) * 10.0;
+        score += static_cast<double>(candidate.moduleIndices.size()) * 18.0;
+    }
     score += candidate.couplingScore * 6.0;
     score += leaderClosed ? 900.0 : 0.0;
     score += inventoryFitsSingleDeck ? 300.0 : 0.0;
@@ -2265,6 +3236,7 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
     summary.exactTargetPieceCards = options.exactTargetPieceCards;
     summary.exactMaxPieceCards = options.exactMaxPieceCards;
     summary.exactStateCap = options.exactStateCap;
+    summary.exactTargetFullBalancedDeck = target_full_balanced_deck_requested(options);
     summary.pickupOrder = options.pickupOrder;
     summary.topCycles.reserve(options.cycleTopK);
     summary.exactTargetCycles.reserve(options.exactTopK);
@@ -2273,6 +3245,25 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
     const std::vector<std::vector<int>> neighbors = build_module_neighbor_table(modules, summary.branchFactor);
     std::unordered_set<std::string> seenPrimitiveCycleKeys;
     std::unordered_map<std::string, CachedCycleEvaluation> cycleEvaluationCache;
+    std::vector<FullDeckFeasibilityProbe> knownBadStructureProbes;
+    const bool hasKnownBadStructureProbe = summary.exactTargetFullBalancedDeck && [&]() {
+        knownBadStructureProbes.reserve(3);
+        const auto append_known_bad_probe = [&](const auto& moduleIndices) {
+            if (!full_deck_cycle_sequence_available(moduleIndices, modules)) {
+                return;
+            }
+            const CycleCandidate knownBadCandidate = make_full_deck_cycle_candidate(moduleIndices, modules);
+            FullDeckFeasibilityProbe knownBadStructureProbe =
+                probe_partial_full_deck_feasibility(knownBadCandidate, modules, options.pickupOrder);
+            if (knownBadStructureProbe.periodOneRootRankConflict) {
+                knownBadStructureProbes.push_back(std::move(knownBadStructureProbe));
+            }
+        };
+        append_known_bad_probe(known_bad_full_deck_cycle_sequence());
+        append_known_bad_probe(known_bad_full_deck_two_trick_swap_sequence_one());
+        append_known_bad_probe(known_bad_full_deck_two_trick_swap_sequence_two());
+        return !knownBadStructureProbes.empty();
+    }();
 
     std::vector<CycleCandidate> frontier;
     frontier.reserve(modules.size());
@@ -2283,7 +3274,10 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
         candidate.nextLeader = next_leader_after_module(candidate.startLeader, modules[moduleIndex]);
         candidate.netSwing = net_swing_after_module(candidate.startLeader, modules[moduleIndex]);
         accumulate_cycle_inventory(&candidate, candidate.startLeader, modules[moduleIndex]);
-        candidate.score = cycle_candidate_score(candidate);
+        candidate.score = cycle_candidate_score(candidate, &options);
+        if (summary.exactTargetFullBalancedDeck) {
+            candidate.score += partial_full_deck_feasibility_bonus(candidate, modules, options.pickupOrder);
+        }
         frontier.push_back(std::move(candidate));
     }
     std::sort(frontier.begin(), frontier.end(), [](const CycleCandidate& lhs, const CycleCandidate& rhs) {
@@ -2306,13 +3300,31 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
                 next.netSwing += net_swing_after_module(candidate.nextLeader, modules[nextIndex]);
                 accumulate_cycle_inventory(&next, candidate.nextLeader, modules[nextIndex]);
                 next.nextLeader = next_leader_after_module(candidate.nextLeader, modules[nextIndex]);
+                if (summary.exactTargetFullBalancedDeck && candidate_contains_known_bad_full_deck_family(next)) {
+                    continue;
+                }
                 if (iabs(next.netSwing) > options.cycleSwingLimit) {
                     continue;
                 }
-                next.score = cycle_candidate_score(next);
+                next.score = cycle_candidate_score(next, &options);
                 if (is_closed_cycle_candidate(next)) {
                     ++summary.closedCandidates;
-                    const CycleCandidate normalized = normalize_closed_cycle_candidate(next, modules);
+                    CycleCandidate normalized = normalize_closed_cycle_candidate(next, modules, &options);
+                    if (summary.exactTargetFullBalancedDeck) {
+                        const FullDeckFeasibilityProbe normalizedProbe =
+                            probe_partial_full_deck_feasibility(normalized, modules, options.pickupOrder);
+                        const bool matchesKnownBadStructure =
+                            hasKnownBadStructureProbe &&
+                            std::any_of(knownBadStructureProbes.begin(), knownBadStructureProbes.end(),
+                                        [&](const FullDeckFeasibilityProbe& knownBadStructureProbe) {
+                                            return full_deck_probe_matches_known_bad_structure(normalizedProbe,
+                                                                                               knownBadStructureProbe);
+                                        });
+                        if (matchesKnownBadStructure) {
+                            continue;
+                        }
+                        normalized.score += partial_full_deck_feasibility_bonus(normalized, normalizedProbe);
+                    }
                     const std::string cycleKey = cycle_candidate_key(normalized);
                     const auto [seenIt, inserted] = seenPrimitiveCycleKeys.emplace(cycleKey);
                     if (!inserted) {
@@ -2323,10 +3335,6 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
                     if (inventory.valid) {
                         ++summary.inventoryValidCycles;
                         consider_top_cycle(summary.topCycles, normalized, options.cycleTopK);
-                        if (inventory_matches_target_piece_cards(inventory, options.exactTargetPieceCards)) {
-                            ++summary.exactTargetMatches;
-                            consider_top_cycle(summary.exactTargetCycles, normalized, options.exactTopK);
-                        }
                         CachedCycleEvaluation evaluation{};
                         const auto cacheIt = cycleEvaluationCache.find(cycleKey);
                         if (cacheIt != cycleEvaluationCache.end()) {
@@ -2338,6 +3346,15 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
                                     validate_forward_solution(normalized, evaluation.sketch, options.pickupOrder);
                             }
                             cycleEvaluationCache.emplace(cycleKey, evaluation);
+                        }
+                        if (summary.exactTargetFullBalancedDeck) {
+                            if (evaluation.sketch.valid) {
+                                ++summary.exactTargetMatches;
+                                consider_top_cycle(summary.exactTargetCycles, normalized, options.exactTopK);
+                            }
+                        } else if (inventory_matches_target_piece_cards(inventory, options.exactTargetPieceCards)) {
+                            ++summary.exactTargetMatches;
+                            consider_top_cycle(summary.exactTargetCycles, normalized, options.exactTopK);
                         }
                         if (evaluation.validation.valid) {
                             ++summary.forwardValidatedCycles;
@@ -2369,6 +3386,9 @@ CycleSearchSummary run_cycle_piece_search(const std::vector<RelativeModule>& mod
         nextFrontier.clear();
         nextFrontier.reserve(compressedFrontier.size());
         for (auto& [signature, candidate] : compressedFrontier) {
+            if (summary.exactTargetFullBalancedDeck) {
+                candidate.score += partial_full_deck_feasibility_bonus(candidate, modules, options.pickupOrder);
+            }
             nextFrontier.push_back(std::move(candidate));
         }
         std::sort(nextFrontier.begin(), nextFrontier.end(), [](const CycleCandidate& lhs, const CycleCandidate& rhs) {
@@ -2460,6 +3480,8 @@ Options parse_options(const int argc, char** argv) {
             require_value(&options.exactTopK);
         } else if (arg == "--exact-target-piece-cards") {
             require_value(&options.exactTargetPieceCards);
+        } else if (arg == "--exact-target-full-balanced-deck") {
+            options.exactTargetFullBalancedDeck = true;
         } else if (arg == "--exact-max-piece-cards") {
             require_value(&options.exactMaxPieceCards);
         } else if (arg == "--cycle-swing-limit") {
@@ -2627,11 +3649,12 @@ void print_combination_trace(const CombinationResult& result, const std::vector<
     }
 }
 
-void print_cycle_trace(const CycleCandidate& candidate, const std::vector<RelativeModule>& modules) {
+void print_cycle_trace_with_title(const char* title, const CycleCandidate& candidate,
+                                  const std::vector<RelativeModule>& modules) {
     const int limit = std::min<int>(static_cast<int>(candidate.moduleIndices.size()), kPrintedCycleTraceLimit);
     std::uint8_t currentLeader = candidate.startLeader;
     std::int32_t netSwing = 0;
-    std::cout << "  Best cycle trace:" << std::endl;
+    std::cout << "  " << title << ':' << std::endl;
     for (int index = 0; index < limit; ++index) {
         const std::uint32_t moduleIndex = candidate.moduleIndices[index];
         if (moduleIndex >= modules.size()) {
@@ -2649,6 +3672,10 @@ void print_cycle_trace(const CycleCandidate& candidate, const std::vector<Relati
         std::cout << "    ... trace truncated after " << limit << " of " << candidate.moduleIndices.size()
                   << " cycle tricks" << std::endl;
     }
+}
+
+void print_cycle_trace(const CycleCandidate& candidate, const std::vector<RelativeModule>& modules) {
+    print_cycle_trace_with_title("Best cycle trace", candidate, modules);
 }
 
 void print_synthesized_cycle_deck_sketch(const SynthesizedDeckSketch& sketch) {
@@ -2826,6 +3853,184 @@ void print_exact_reservoir_batch_summary(const ExactReservoirBatchSummary& summa
     }
 }
 
+void print_targeted_full_balanced_deck_summary(const CycleSearchSummary& summary,
+                                               const std::vector<RelativeModule>& modules) {
+    std::cout << "  Targeted full balanced deck:" << std::endl;
+    std::cout << "    requested deck footprint: 26/26" << std::endl;
+    std::cout << "    matching concrete 26/26 deck sketches seen: " << summary.exactTargetMatches << std::endl;
+    std::cout << "    retained targeted candidates: " << summary.exactTargetCycles.size() << std::endl;
+    if (summary.exactTargetCycles.empty()) {
+        std::cout << "    exact status: no matching concrete 26/26 candidates retained" << std::endl;
+        const int diagnosticLimit = std::min<int>(3, static_cast<int>(summary.topCycles.size()));
+        struct FailedSiblingDiagnostic {
+            int candidateIndex = -1;
+            const CycleCandidate* candidate = nullptr;
+            FullDeckSketchDiagnostic diagnostic;
+        };
+        std::vector<FailedSiblingDiagnostic> siblingDiagnostics;
+        siblingDiagnostics.reserve(2);
+        if (diagnosticLimit > 0) {
+            std::cout << "    top failed concrete-sketch diagnostics:" << std::endl;
+        }
+        for (int index = 0; index < diagnosticLimit; ++index) {
+            const CycleCandidate& candidate = summary.topCycles[index];
+            const CycleInventoryProfile inventory = analyze_cycle_inventory(candidate, modules);
+            FullDeckSketchDiagnostic diagnostic{};
+            const SynthesizedDeckSketch sketch =
+                synthesize_cycle_deck_sketch_with_diagnostic(candidate, modules, summary.pickupOrder, &diagnostic);
+            if (index == 0) {
+                std::cout << "    closest so far: candidate #1 cycle-tricks=" << candidate.moduleIndices.size()
+                          << " piece-cards=" << inventory.playerTotals[0] << '/' << inventory.playerTotals[1]
+                          << " failed-at="
+                          << (sketch.valid ? "valid" : full_deck_sketch_failure_label(diagnostic.reason));
+                if (!sketch.valid) {
+                    std::cout << " detail=" << full_deck_sketch_failure_detail(diagnostic);
+                }
+                std::cout << std::endl;
+            }
+            std::cout << "      candidate #" << (index + 1) << " piece-cards=" << inventory.playerTotals[0] << '/'
+                      << inventory.playerTotals[1] << " sketch="
+                      << (sketch.valid ? "valid" : full_deck_sketch_failure_label(diagnostic.reason));
+            if (!sketch.valid) {
+                std::cout << " detail=" << full_deck_sketch_failure_detail(diagnostic);
+            }
+            std::cout << std::endl;
+            if (index == 0 && !sketch.valid && diagnostic.reason == kSketchRootRankConflict &&
+                !diagnostic.rootMemberTokens.empty()) {
+                std::cout << "      root-members: " << full_deck_sketch_root_members_detail(diagnostic)
+                          << std::endl;
+                if (diagnostic.closureConflictSlotToken >= 0 && diagnostic.closureConflictMappedToken >= 0) {
+                    std::cout << "      first contradictory closure merge: "
+                              << full_deck_sketch_closure_conflict_detail(diagnostic) << std::endl;
+                }
+                if (!diagnostic.closureConflicts.empty()) {
+                    std::cout << "      contradictory closure merges:" << std::endl;
+                    for (std::size_t closureIndex = 0; closureIndex < diagnostic.closureConflicts.size(); ++closureIndex) {
+                        std::cout << "        " << (closureIndex + 1) << ". "
+                                  << full_deck_sketch_closure_conflict_detail(
+                                         diagnostic.closureConflicts[closureIndex])
+                                  << std::endl;
+                    }
+                }
+                print_cycle_trace_with_title("Failed concrete-sketch cycle trace", candidate, modules);
+            }
+            if (!sketch.valid && diagnostic.reason == kSketchRootRankConflict && siblingDiagnostics.size() < 2) {
+                siblingDiagnostics.push_back({index + 1, &candidate, diagnostic});
+            }
+        }
+        if (siblingDiagnostics.size() == 2) {
+            print_full_deck_sketch_family_comparison(siblingDiagnostics[0].candidateIndex,
+                                                     siblingDiagnostics[0].diagnostic,
+                                                     siblingDiagnostics[1].candidateIndex,
+                                                     siblingDiagnostics[1].diagnostic);
+            if (siblingDiagnostics[0].candidate != nullptr && siblingDiagnostics[1].candidate != nullptr) {
+                print_cycle_module_substitution_comparison(
+                    "candidate #" + std::to_string(siblingDiagnostics[0].candidateIndex),
+                    *siblingDiagnostics[0].candidate,
+                    "candidate #" + std::to_string(siblingDiagnostics[1].candidateIndex),
+                    *siblingDiagnostics[1].candidate, modules);
+            }
+        }
+        if (!siblingDiagnostics.empty() && known_bad_full_deck_cycle_available(modules)) {
+            FullDeckSketchDiagnostic knownBadDiagnostic{};
+            const CycleCandidate knownBadCandidate = make_known_bad_full_deck_cycle_candidate(modules);
+            synthesize_cycle_deck_sketch_with_diagnostic(knownBadCandidate, modules, summary.pickupOrder,
+                                                         &knownBadDiagnostic);
+            if (knownBadDiagnostic.reason == kSketchRootRankConflict && !knownBadDiagnostic.rootMemberTokens.empty()) {
+                print_full_deck_sketch_family_comparison_with_labels(
+                    "candidate #" + std::to_string(siblingDiagnostics.front().candidateIndex),
+                    siblingDiagnostics.front().diagnostic,
+                    "pruned bad family", knownBadDiagnostic, "comparison against pruned bad family");
+            }
+        }
+        return;
+    }
+
+    unsigned long long repeatedCount = 0;
+    unsigned long long finiteCount = 0;
+    unsigned long long unresolvedCount = 0;
+    struct TargetedFullDeckKpiLeader {
+        int candidateIndex = -1;
+        const CycleCandidate* candidate = nullptr;
+        CycleInventoryProfile inventory;
+        SynthesizedDeckSketch sketch;
+        ForwardValidationResult validation;
+    };
+    auto better_targeted_full_deck_kpi_leader = [](const TargetedFullDeckKpiLeader& lhs,
+                                                   const TargetedFullDeckKpiLeader& rhs) {
+        const bool lhsNonRepeating = !lhs.validation.repeated;
+        const bool rhsNonRepeating = !rhs.validation.repeated;
+        if (lhsNonRepeating != rhsNonRepeating) {
+            return lhsNonRepeating;
+        }
+        if (lhs.validation.tricks != rhs.validation.tricks) {
+            return lhs.validation.tricks > rhs.validation.tricks;
+        }
+        if (lhs.validation.cardPlays != rhs.validation.cardPlays) {
+            return lhs.validation.cardPlays > rhs.validation.cardPlays;
+        }
+        if (lhs.validation.ended != rhs.validation.ended) {
+            return lhs.validation.ended;
+        }
+        if (lhs.candidate != nullptr && rhs.candidate != nullptr &&
+            lhs.candidate->moduleIndices.size() != rhs.candidate->moduleIndices.size()) {
+            return lhs.candidate->moduleIndices.size() > rhs.candidate->moduleIndices.size();
+        }
+        return lhs.candidateIndex < rhs.candidateIndex;
+    };
+    bool hasKpiLeader = false;
+    TargetedFullDeckKpiLeader kpiLeader{};
+    for (std::size_t index = 0; index < summary.exactTargetCycles.size(); ++index) {
+        const CycleCandidate& candidate = summary.exactTargetCycles[index];
+        const CycleInventoryProfile inventory = analyze_cycle_inventory(candidate, modules);
+        const SynthesizedDeckSketch sketch = synthesize_cycle_deck_sketch(candidate, modules, summary.pickupOrder);
+        const ForwardValidationResult validation = validate_forward_solution(candidate, sketch, summary.pickupOrder);
+        if (validation.repeated) {
+            ++repeatedCount;
+        } else if (validation.ended) {
+            ++finiteCount;
+        } else {
+            ++unresolvedCount;
+        }
+        const TargetedFullDeckKpiLeader candidateLeader = {
+            static_cast<int>(index + 1),
+            &candidate,
+            inventory,
+            sketch,
+            validation,
+        };
+        if (!hasKpiLeader || better_targeted_full_deck_kpi_leader(candidateLeader, kpiLeader)) {
+            kpiLeader = candidateLeader;
+            hasKpiLeader = true;
+        }
+        std::cout << "    candidate #" << (index + 1) << " cycle-tricks=" << candidate.moduleIndices.size()
+                  << " piece-cards=" << inventory.playerTotals[0] << '/' << inventory.playerTotals[1]
+                  << " full-deck-loop-repeats=" << sketch.exactPeriodMultiplier
+                  << " forward-status=" << forward_validation_status_label(validation) << std::endl;
+    }
+    std::cout << "    aggregate repeated=" << repeatedCount << " finite=" << finiteCount
+              << " unresolved=" << unresolvedCount << std::endl;
+    if (repeatedCount == 0) {
+        std::cout << "    exact repeating candidates in this set: none" << std::endl;
+    }
+    if (hasKpiLeader && kpiLeader.candidate != nullptr) {
+        std::cout << "    KPI leader: candidate #" << kpiLeader.candidateIndex
+                  << " cycle-tricks=" << kpiLeader.candidate->moduleIndices.size()
+                  << " piece-cards=" << kpiLeader.inventory.playerTotals[0] << '/'
+                  << kpiLeader.inventory.playerTotals[1]
+                  << " forward-status=" << forward_validation_status_label(kpiLeader.validation)
+                  << " tricks=" << kpiLeader.validation.tricks
+                  << " card-plays=" << kpiLeader.validation.cardPlays << std::endl;
+        if (kpiLeader.validation.repeated) {
+            std::cout << "    repeated after: " << kpiLeader.validation.repeatedAfterTricks << " tricks / "
+                      << kpiLeader.validation.repeatedAfterCardPlays << " card plays" << std::endl;
+        }
+        std::cout << "    exact P1 deck: " << ranks_to_string(kpiLeader.sketch.decks[0]) << std::endl;
+        std::cout << "    exact P2 deck: " << ranks_to_string(kpiLeader.sketch.decks[1]) << std::endl;
+        std::cout << "    KPI detail: " << kpiLeader.validation.summary << std::endl;
+    }
+}
+
 void print_cycle_search_summary(const CycleSearchSummary& summary, const std::vector<RelativeModule>& modules) {
     ExactReservoirBatchSummary exactReservoirBatch{};
     if (!summary.topCycles.empty()) {
@@ -2886,7 +4091,9 @@ void print_cycle_search_summary(const CycleSearchSummary& summary, const std::ve
     print_forward_validation_summary(validation);
     print_exact_reservoir_search_summary(exactReservoirResult);
     print_exact_reservoir_batch_summary(exactReservoirBatch, "Exact reservoir check across retained top candidates:");
-    if (summary.exactTargetPieceCards > 0) {
+    if (summary.exactTargetFullBalancedDeck) {
+        print_targeted_full_balanced_deck_summary(summary, modules);
+    } else if (summary.exactTargetPieceCards > 0) {
         std::cout << "  Targeted exact reservoir tier:" << std::endl;
         std::cout << "    requested piece-cards=" << summary.exactTargetPieceCards << '/'
                   << summary.exactTargetPieceCards << std::endl;

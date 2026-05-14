@@ -21,6 +21,18 @@ set_target_properties(bmn_mtc_demo PROPERTIES
     CUDA_ARCHITECTURES native
 )
 
+find_program(POWERSHELL_EXECUTABLE NAMES pwsh powershell)
+if(POWERSHELL_EXECUTABLE)
+    add_custom_target(
+        run_full_deck_probe
+        COMMAND ${POWERSHELL_EXECUTABLE} -NoProfile -ExecutionPolicy Bypass -File "${CMAKE_SOURCE_DIR}/scripts/run_full_deck_probe.ps1" -Configuration $<CONFIG> -BuildDir "${CMAKE_BINARY_DIR}" -SkipBuild
+        DEPENDS bmn_mtc_demo
+        USES_TERMINAL
+        WORKING_DIRECTORY ${CMAKE_SOURCE_DIR}
+        COMMENT "Running automated full-deck probe"
+    )
+endif()
+
 add_test(
     NAME pickup_order_regression
     COMMAND bmn_mtc_demo --pickup-regression-demo

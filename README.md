@@ -46,6 +46,7 @@ Useful switches:
 - `--exact-state-cap N` sets the exhaustive exact-state ceiling for each exact-reservoir pass.
 - `--exact-max-piece-cards N` raises or lowers the per-player reservoir footprint allowed for exact enumeration.
 - `--exact-target-piece-cards N` adds a dedicated exact tier pass for matching `N/N` primitive-cycle reservoirs gathered across all inventory-valid closures, not just the default reported top list.
+- `--exact-target-full-balanced-deck` switches the targeted pass from `N/N` reservoir footprints to concrete synthesized `26/26` balanced decks. `--exact-target-piece-cards 26` is treated as the same request.
 - `--pickup-order play|reverse` changes how a winner places a captured pile on the bottom of their deck across exact replay, reverse predecessor search, and combination scans.
 - `--pickup-regression-demo` runs a deterministic exhausted-winner regression check and exits nonzero if play-order and reverse-order handling stop diverging or stop round-tripping cleanly.
 - `--trajectory-cap N` limits tricks traced per scanned combination.
@@ -74,6 +75,48 @@ Example targeted exact pass for the `8/8` reservoir tier:
 ```powershell
 .\build\Release\bmn_mtc_demo.exe --max-module-depth 3 --max-module-cards 12 --cycle-search-depth 128 --cycle-beam-width 512 --cycle-branch-factor 24 --cycle-top-k 10 --cycle-swing-limit 26 --exact-top-k 4 --exact-target-piece-cards 8 --exact-max-piece-cards 8 --exact-state-cap 1000000 --no-eigen
 ```
+
+Example targeted pass for concrete balanced `26/26` decks:
+
+```powershell
+.\build\Release\bmn_mtc_demo.exe --max-module-depth 3 --max-module-cards 12 --cycle-search-depth 128 --cycle-beam-width 512 --cycle-branch-factor 24 --cycle-top-k 10 --cycle-swing-limit 26 --exact-top-k 5 --exact-target-full-balanced-deck --no-eigen
+```
+
+Automated wide full-deck exploratory run:
+
+```powershell
+.\scripts\run_full_deck_probe.ps1
+```
+
+This performs the current default workflow in one shot:
+
+- builds `Release`
+- runs `pickup_order_regression`
+- runs the standard wide `--exact-target-full-balanced-deck` probe
+- stores each run in its own timestamped bundle under `automation-runs/`
+
+Each bundle contains:
+
+- `full.log`
+- `summary.log`
+- `delta.log`
+- `metadata.txt`
+- `probe-args.txt`
+
+`delta.log` compares the new bundle against the previous bundle with the same run label, so iterative prune passes show what actually changed.
+
+The same workflow is also exposed as a build target:
+
+```powershell
+cmake --build build --config Release --target run_full_deck_probe
+```
+
+Useful script switches:
+
+- `-SkipBuild` reuses the current binary.
+- `-SkipTests` skips `ctest`.
+- `-RunLabel name` changes the bundle prefix while keeping the timestamped archive layout.
+- `-ProbeArgs ...` overrides the default probe arguments.
 
 Example pickup-order regression demo:
 
